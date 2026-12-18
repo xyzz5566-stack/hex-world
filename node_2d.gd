@@ -842,11 +842,10 @@ func _on_hold_pressed() -> void:
 	if fan:
 		_redraw_sectors(fan, preview_sectors, preview_rotation)
 	_set_label(preview_tile, preview_sectors, 0)
-	pending_preview = preview_sectors.duplicate()
-	_update_hold_button()
 	# 統一「當前預覽」來源：pending_preview 必須與 preview_sectors 同步，
 	# 否則放置時會拿到替換前的舊資料（放同一塊的 bug）
 	pending_preview = preview_sectors.duplicate()
+	_update_hold_button()
 	# 換完地形要立刻重算匹配邊與黃光提示
 	_refresh_preview_links()
 	_refresh_next_preview()
