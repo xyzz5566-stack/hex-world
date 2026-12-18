@@ -35,6 +35,8 @@ var preview_tile: Node2D = null
 var preview_coord := Vector2i.ZERO
 var preview_rotation := 0
 var preview_sectors: Array = []
+var next_sectors: Array = []
+var next_preview: Node2D = null # 右下角迷你六邊形
 
 var free_undo_left := 5
 var undo_button: Button = null
@@ -113,6 +115,7 @@ func _start_round() -> void:
 		rng.randomize()
 		tiles_left = -1
 	_roll_styles()
+	next_sectors = _random_sectors()
 
 	# 三塊起始地塊（不列入復原紀錄）
 	_place_initial(Vector2i(0, 0), Terrain.CITY)
@@ -121,6 +124,7 @@ func _start_round() -> void:
 	for c in [Vector2i(0, 0), Vector2i(1, 0), Vector2i(0, 1)]:
 		_recalculate_tile_and_neighbors(c, false)
 	_draw_edge_links()
+	_refresh_next_preview()
 	_update_hud()
 
 
@@ -241,39 +245,17 @@ func _make_tile(coord: Vector2i, sectors: Array, rotation: int) -> Node2D:
 	var tile := Node2D.new()
 	tile.name = "Tile"
 	tile.position = _hex_to_pixel(coord)
-	tile.rotation_degrees = rotation * 60.0
+	# 節點永遠不旋轉：斜視外框與底座必須貼平地面
+	tile.rotation_degrees = 0.0
 	# y 越小越後面，下方地塊蓋在前面
 	tile.z_index = clampi(int(tile.position.y / 10.0), -200, 200)
 
-	# 底座厚度：同輪廓往下推移形成的深色側面
-	var pts := _hex_points()
-	var side := PackedVector2Array()
-	for v in pts:
-		side.append(v)
-	for i in range(pts.size() - 1, -1, -1):
-		side.append(pts[i] + Vector2(0.0, BASE_DEPTH))
-	var base := Polygon2D.new()
-	base.name = "Base"
-	base.polygon = side
-	base.color = Color(0.10, 0.11, 0.13, 0.95)
-	tile.add_child(base)
-
-	# 三個 120 度扇形（各涵蓋 2 條邊）
-	var fan := Node2D.new()
-	fan.name = "Sectors"
-	tile.add_child(fan)
-	for k in 3:
-		var poly := Polygon2D.new()
-		var shape := PackedVector2Array([Vector2.ZERO, _hex_vertex(2 * k), _hex_vertex(2 * k + 1), _hex_vertex(2 * k + 2)])
-		poly.polygon = shape
-		poly.color = _terrain_color(int(sectors[k]))
-		fan.add_child(poly)
+	tile.add_child(_build_hex_visual(sectors, rotation))
 
 	var lbl := Label.new()
 	lbl.name = "InfoLabel"
 	lbl.position = Vector2(-HEX_SIZE, -12.0)
 	lbl.size = Vector2(HEX_SIZE * 2.0, 24.0)
-	lbl.rotation_degrees = -rotation * 60.0 # 文字保持水平
 	lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	lbl.add_theme_font_size_override("font_size", 20)
@@ -284,6 +266,48 @@ func _make_tile(coord: Vector2i, sectors: Array, rotation: int) -> Node2D:
 
 	add_child(tile)
 	return tile
+
+
+# 底座 + 三個扇形；旋轉只改扇形頂點索引，不動節點
+func _build_hex_visual(sectors: Array, rotation: int) -> Node2D:
+	var visual := Node2D.new()
+	visual.name = "Visual"
+
+	var pts := _hex_points()
+	var side := PackedVector2Array()
+	for v in pts:
+		side.append(v)
+	for i in range(pts.size() - 1, -1, -1):
+		side.append(pts[i] + Vector2(0.0, BASE_DEPTH))
+	var base := Polygon2D.new()
+	base.name = "Base"
+	base.polygon = side
+	base.color = Color(0.10, 0.11, 0.13, 0.95)
+	visual.add_child(base)
+
+	var fan := Node2D.new()
+	fan.name = "Sectors"
+	visual.add_child(fan)
+	_redraw_sectors(fan, sectors, rotation)
+	return visual
+
+
+# 依 rotation 重算 3 個扇形（120° 弧，涵蓋 2 條邊）
+func _redraw_sectors(fan: Node2D, sectors: Array, rotation: int) -> void:
+	for c in fan.get_children():
+		c.queue_free()
+	var rot: int = ((rotation % 6) + 6) % 6
+	for k in 3:
+		var i0: int = (2 * k + rot) % 6
+		var poly := Polygon2D.new()
+		poly.polygon = PackedVector2Array([
+			Vector2.ZERO,
+			_hex_vertex(i0),
+			_hex_vertex((i0 + 1) % 6),
+			_hex_vertex((i0 + 2) % 6),
+		])
+		poly.color = _terrain_color(int(sectors[k]))
+		fan.add_child(poly)
 
 
 func _set_label(tile: Node2D, sectors: Array, lv: int) -> void:
@@ -299,12 +323,18 @@ func _set_label(tile: Node2D, sectors: Array, lv: int) -> void:
 # ---------- 預覽與放置 ----------
 
 func _show_preview(coord: Vector2i) -> void:
-	if preview_tile and is_instance_valid(preview_tile):
+	var had_preview := preview_tile != null and is_instance_valid(preview_tile)
+	if had_preview:
 		preview_tile.queue_free()
+	if not had_preview:
+		preview_rotation = 0
 	preview_coord = coord
-	preview_sectors = _random_sectors()
-	preview_rotation = 0
-	preview_tile = _make_tile(coord, preview_sectors, 0)
+	# 用「下一塊」的地形，放置後才補抽新的一組
+	if next_sectors.is_empty():
+		next_sectors = _random_sectors()
+	preview_sectors = next_sectors.duplicate()
+	# 換格時保留目前朝向，避免旋轉成果被清掉
+	preview_tile = _make_tile(coord, preview_sectors, preview_rotation)
 	preview_tile.modulate = Color(1, 1, 1, 0.55)
 	_set_label(preview_tile, preview_sectors, 0)
 	_refresh_preview_links()
@@ -314,9 +344,11 @@ func _on_rotate_pressed() -> void:
 	if preview_tile == null:
 		print("先點空白格產生預覽")
 		return
+	# 只改朝向並重繪扇形；不動 preview_coord、不重抽 sectors
 	preview_rotation = (preview_rotation + 1) % 6
-	preview_tile.rotation_degrees = preview_rotation * 60.0
-	preview_tile.get_node("InfoLabel").rotation_degrees = -preview_rotation * 60.0
+	var fan := preview_tile.get_node_or_null("Visual/Sectors") as Node2D
+	if fan:
+		_redraw_sectors(fan, preview_sectors, preview_rotation)
 	_refresh_preview_links()
 
 
@@ -332,6 +364,8 @@ func _on_place_pressed() -> void:
 	tile.modulate = Color(1, 1, 1, 1)
 	preview_tile = null
 	var secs: Array = preview_sectors.duplicate()
+	# 本塊放置後補抽新的「下一塊」
+	next_sectors = _random_sectors()
 	grid_data[coord] = {
 		"terrain": int(secs[0]),
 		"rotation": preview_rotation,
@@ -587,10 +621,60 @@ func _handle_tap(pos: Vector2) -> void:
 	var coord := _pixel_to_hex(_screen_to_world(pos))
 	if grid_data.has(coord):
 		return # 已有地塊，忽略
+	if not _is_legal_spot(coord):
+		return # 只能接在既有地塊旁
 	_show_preview(coord)
 
 
+# 空白格且至少有一個已放置鄰居才算合法
+func _is_legal_spot(coord: Vector2i) -> bool:
+	for d in DIRS:
+		if grid_data.has(coord + d):
+			return true
+	return false
+
+
 # ---------- 底部 UI ----------
+
+# 右下角「下一塊」迷你斜視六邊形
+func _build_next_preview(root: Control) -> void:
+	var holder := Control.new()
+	holder.anchor_left = 1.0
+	holder.anchor_right = 1.0
+	holder.anchor_top = 1.0
+	holder.anchor_bottom = 1.0
+	holder.offset_left = -170.0
+	holder.offset_right = -20.0
+	holder.offset_top = -300.0
+	holder.offset_bottom = -140.0
+	holder.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	root.add_child(holder)
+
+	var tip := Label.new()
+	tip.text = "下一塊"
+	tip.position = Vector2(0, 0)
+	tip.size = Vector2(150, 24)
+	tip.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	tip.add_theme_font_size_override("font_size", 16)
+	holder.add_child(tip)
+
+	next_preview = Node2D.new()
+	next_preview.name = "NextPreview"
+	next_preview.position = Vector2(75, 88)
+	next_preview.scale = Vector2(0.62, 0.62) # 迷你尺寸
+	holder.add_child(next_preview)
+	_refresh_next_preview()
+
+
+func _refresh_next_preview() -> void:
+	if next_preview == null or not is_instance_valid(next_preview):
+		return
+	for c in next_preview.get_children():
+		c.queue_free()
+	if next_sectors.is_empty():
+		return
+	next_preview.add_child(_build_hex_visual(next_sectors, 0))
+
 
 func _build_ui() -> void:
 	var layer := CanvasLayer.new()
@@ -646,6 +730,8 @@ func _build_ui() -> void:
 
 	for b in [rotate_btn, place_btn, undo_button]:
 		box.add_child(b)
+
+	_build_next_preview(root)
 
 
 func _update_hud() -> void:
