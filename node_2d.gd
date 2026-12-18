@@ -185,7 +185,7 @@ func _count_edge_matches(coord: Vector2i) -> int:
 	if not grid_data.has(coord):
 		return 0
 	var entry: Dictionary = grid_data[coord]
-	var m := 0
+	var m: int = 0
 	for i in 6:
 		var nb: Vector2i = coord + DIRS[i]
 		if not grid_data.has(nb):
@@ -327,8 +327,8 @@ func _redraw_sectors(fan: Node2D, sectors: Array, rotation: int, with_props := t
 # 在扇形質心附近畫 1～2 個極簡立體小物件剪影
 # 只用扇形索引 k 決定擺位，重繪（旋轉）時位置穩定不亂跳
 func _add_sector_props(fan: Node2D, k: int, terrain: int, c: Vector2) -> void:
-	var tint := style_tints[terrain]
-	var sidx := style_idx[terrain]
+	var tint: Color = style_tints[terrain]
+	var sidx: int = int(style_idx[terrain])
 	# 各扇形稍微錯開，避免三塊小物件擠在同一點
 	var off := Vector2(0.0, 0.0)
 	match k:
@@ -531,7 +531,7 @@ func _on_place_pressed() -> void:
 	_bounce_in(tile)
 	var pop_text := "+%d" % gained
 	if matched >= 6:
-		pop_text = "6邊 +%d!" % gained
+		pop_text = "6連 +%d!" % gained
 	_float_score(coord, pop_text)
 	if score > highest_score:
 		highest_score = score
@@ -668,7 +668,7 @@ func _recalculate_tile_and_neighbors(coord: Vector2i, animate: bool) -> void:
 	for c in targets:
 		if not grid_data.has(c):
 			continue
-		var count := _count_edge_matches(c)
+		var count: int = _count_edge_matches(c)
 		var old: int = grid_data[c]["match_count"]
 		grid_data[c]["match_count"] = count
 		var node: Node2D = grid_data[c]["node"]
@@ -708,10 +708,14 @@ func _float_score(coord: Vector2i, text: String) -> void:
 	lbl.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.85))
 	lbl.add_theme_constant_override("outline_size", 5)
 	add_child(lbl)
+	# 先放大彈出，再上飄淡出
+	lbl.pivot_offset = lbl.size * 0.5
+	lbl.scale = Vector2(0.6, 0.6)
 	var tw := create_tween()
 	tw.set_parallel(true)
+	tw.tween_property(lbl, "scale", Vector2(1.15, 1.15), 0.12).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
 	tw.tween_property(lbl, "position:y", lbl.position.y - 70.0, 0.7)
-	tw.tween_property(lbl, "modulate:a", 0.0, 0.7)
+	tw.tween_property(lbl, "modulate:a", 0.0, 0.7).set_delay(0.15)
 	tw.chain().tween_callback(lbl.queue_free)
 
 
@@ -719,6 +723,14 @@ func _float_score(coord: Vector2i, text: String) -> void:
 
 func _hex_center(coord: Vector2i) -> Vector2:
 	return _hex_to_pixel(coord)
+
+
+# 共用邊中點（斜視壓扁後），供色帶與特效定位
+func _edge_mid(a: Vector2i, b: Vector2i) -> Vector2:
+	var di: int = DIRS.find(b - a)
+	if di < 0:
+		return _hex_center(a)
+	return _hex_center(a) + (_hex_vertex((di + 5) % 6) + _hex_vertex(di)) * 0.5
 
 
 # 預覽地塊與同地形鄰居之間的亮色連線
@@ -733,8 +745,8 @@ func _refresh_preview_links() -> void:
 		var nb: Vector2i = preview_coord + DIRS[i]
 		if not grid_data.has(nb):
 			continue
-		var mine := _sector_terrain_at(entry, _dir_to_edge(i))
-		var theirs := _sector_terrain_at(grid_data[nb], _dir_to_edge((i + 3) % 6))
+		var mine: int = _sector_terrain_at(entry, _dir_to_edge(i))
+		var theirs: int = _sector_terrain_at(grid_data[nb], _dir_to_edge((i + 3) % 6))
 		if mine == theirs:
 			_draw_link(preview_links, preview_coord, nb, Color(1, 1, 0.6, 0.95), 12.0)
 func _clear_preview_links() -> void:
@@ -744,13 +756,29 @@ func _clear_preview_links() -> void:
 		c.queue_free()
 
 
+# 在 a、b 兩格的共用邊上畫色帶：貼平斜視地面、只佔接縫處
 func _draw_link(parent: Node2D, a: Vector2i, b: Vector2i, color: Color, width: float) -> void:
+	var di: int = DIRS.find(b - a)
+	if di < 0:
+		return
+	# dir i 的共用邊 = 頂點 (i+5)%6 到頂點 i（本地座標，未旋轉）
+	var pa: Vector2 = _hex_vertex((di + 5) % 6)
+	var pb: Vector2 = _hex_vertex(di)
+	var center: Vector2 = _hex_center(a)
+	# 兩端各往外延伸一點，讓色帶跨過角落縫隙
+	var edge_dir: Vector2 = (pb - pa).normalized() * 4.0
 	var line := Line2D.new()
-	line.add_point(_hex_center(a))
-	line.add_point(_hex_center(b))
+	line.add_point(center + pa - edge_dir)
+	line.add_point(center + pb + edge_dir)
 	line.width = width
 	line.default_color = color
-	line.z_index = -1
+	line.begin_cap_mode = Line2D.LINE_CAP_ROUND
+	line.end_cap_mode = Line2D.LINE_CAP_ROUND
+	line.antialiased = true
+	# 與地塊共用同一套 y 排序，色帶貼在接縫、不干擾前後遮擋
+	var za: int = clampi(int(_hex_center(a).y / 10.0), -200, 200)
+	var zb: int = clampi(int(_hex_center(b).y / 10.0), -200, 200)
+	line.z_index = maxi(za, zb)
 	parent.add_child(line)
 
 
@@ -766,13 +794,13 @@ func _draw_edge_links() -> void:
 			var nb: Vector2i = coord + DIRS[i]
 			if not grid_data.has(nb):
 				continue
-			var t1 := _sector_terrain_at(grid_data[coord], _dir_to_edge(i))
-			var t2 := _sector_terrain_at(grid_data[nb], _dir_to_edge((i + 3) % 6))
+			var t1: int = _sector_terrain_at(grid_data[coord], _dir_to_edge(i))
+			var t2: int = _sector_terrain_at(grid_data[nb], _dir_to_edge((i + 3) % 6))
 			if t1 != t2:
 				continue
-			var col: Color = _terrain_color(t1)
-			col.a = 0.45
-			_draw_link(edge_links, coord, nb, col, 18.0)
+			var col: Color = _terrain_color(t1).lightened(0.12)
+			col.a = 0.85
+			_draw_link(edge_links, coord, nb, col, 14.0)
 # ---------- 觸控輸入：拖曳、縮放、點擊 ----------
 
 func _screen_to_world(pos: Vector2) -> Vector2:
