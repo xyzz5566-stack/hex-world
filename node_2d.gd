@@ -48,9 +48,12 @@ var undo_button: Button = null
 
 # Camera2D 拖曳／縮放
 var camera: Camera2D = null
+const ROTATE_DRAG_PX := 40.0 # 每位移 40px 旋轉一格
 const DRAG_THRESHOLD := 10.0 # 位移門檻：超過即視為拖曳
 const ZOOM_MIN := 0.5
 const ZOOM_MAX := 2.0
+var rotate_drag_active := false
+var rotate_drag_accum := 0.0
 var dragging := false
 var drag_moved := false
 var drag_total := 0.0
@@ -113,7 +116,7 @@ func _start_round() -> void:
 	gems = 0
 	free_undo_left = 5
 	if undo_button:
-		undo_button.text = "復原 (%d)" % free_undo_left
+		undo_button.text = "返回 (%d)" % free_undo_left
 
 	# 每日模式固定當天種子，無限模式每局隨機
 	rng = RandomNumberGenerator.new()
@@ -490,16 +493,47 @@ func _show_preview(coord: Vector2i) -> void:
 	_refresh_legal_hints()
 
 
-func _on_rotate_pressed() -> void:
-	if preview_tile == null:
+# 旋轉預覽地塊：只改朝向並重繪扇形與高亮邊，不動座標、不重抽地形
+func _rotate_preview(step: int) -> void:
+	if preview_tile == null or not is_instance_valid(preview_tile):
 		print("先點空白格產生預覽")
 		return
-	# 只改朝向並重繪扇形；不動 preview_coord、不重抽 sectors
-	preview_rotation = (preview_rotation + 1) % 6
+	preview_rotation = ((preview_rotation + step) % 6 + 6) % 6
 	var fan := preview_tile.get_node_or_null("Visual/Sectors") as Node2D
 	if fan:
 		_redraw_sectors(fan, preview_sectors, preview_rotation)
 	_refresh_preview_links()
+
+
+func _on_rotate_pressed() -> void:
+	_rotate_preview(1)
+
+
+func _on_rotate_left_pressed() -> void:
+	_rotate_preview(-1)
+
+
+# 按住預覽地塊左右拖曳：每位移約 40px 轉一格
+func _begin_rotate_drag() -> void:
+	rotate_drag_active = true
+	rotate_drag_accum = 0.0
+	dragging = false
+	drag_moved = true # 避免放開時誤判成點擊
+
+
+func _rotate_drag_step(dx: float) -> void:
+	rotate_drag_accum += dx
+	while absf(rotate_drag_accum) >= ROTATE_DRAG_PX:
+		var step: int = 1 if rotate_drag_accum > 0.0 else -1
+		rotate_drag_accum -= float(step) * ROTATE_DRAG_PX
+		_rotate_preview(step)
+
+
+# 觸點是否落在目前預覽地塊上
+func _is_on_preview(pos: Vector2) -> bool:
+	if preview_tile == null or not is_instance_valid(preview_tile):
+		return false
+	return _pixel_to_hex(_screen_to_world(pos)) == preview_coord
 
 
 func _on_place_pressed() -> void:
@@ -546,12 +580,7 @@ func _on_place_pressed() -> void:
 		pop_text = "%d連 +%d!" % [matched, gained]
 		pop_col = Color(1, 0.84, 0.30)
 	_float_score(coord, pop_text, pop_col)
-	# 六邊完美匹配：額外贈送 1 次免費復原
-	if matched >= 6:
-		free_undo_left += 1
-		if undo_button:
-			undo_button.text = "復原 (%d)" % free_undo_left
-		_float_score(coord + Vector2i(0, -1), "+1 復原", Color(0.55, 1.0, 0.75), 0.35)
+	# 免費復原固定每局 5 次，不因連擊增減
 	if score > highest_score:
 		highest_score = score
 	# 每 100 分 1 顆寶石（以歷史最高分計算，復原不會重複刷）
@@ -606,7 +635,7 @@ func _update_hold_button() -> void:
 	if hold_button == null or not is_instance_valid(hold_button):
 		return
 	hold_button.disabled = not can_hold
-	hold_button.text = "保留" if can_hold else "已保留"
+	hold_button.text = "替換" if can_hold else "已替換"
 
 
 # 左下角「保留格」迷你斜視六邊形（純色簡潔）
@@ -637,15 +666,6 @@ func _build_hold_preview(root: Control) -> void:
 	hold_preview.scale = Vector2(0.62, 0.62) # 迷你尺寸
 	holder.add_child(hold_preview)
 
-	hold_button = Button.new()
-	hold_button.text = "保留"
-	hold_button.offset_left = 1.0
-	hold_button.offset_right = 149.0
-	hold_button.offset_top = 118.0
-	hold_button.offset_bottom = 158.0
-	hold_button.add_theme_font_size_override("font_size", 20)
-	hold_button.pressed.connect(_on_hold_pressed)
-	holder.add_child(hold_button)
 	_refresh_hold_preview()
 
 
@@ -673,7 +693,7 @@ func _on_undo_pressed() -> void:
 		tiles_left += 1
 	round_over = false # 復原後解除鎖定
 	free_undo_left -= 1
-	undo_button.text = "復原 (%d)" % free_undo_left
+	undo_button.text = "返回 (%d)" % free_undo_left
 	_recalculate_tile_and_neighbors(coord, false)
 	_draw_edge_links()
 	_refresh_legal_hints()
@@ -751,7 +771,7 @@ func _edge_mid(a: Vector2i, b: Vector2i) -> Vector2:
 	var di: int = DIRS.find(b - a)
 	if di < 0:
 		return _hex_center(a)
-	return _hex_center(a) + (_hex_vertex((di + 5) % 6) + _hex_vertex(di)) * 0.5
+	return _hex_center(a) + (_hex_vertex((-1 - di + 12) % 6) + _hex_vertex((-di + 12) % 6)) * 0.5
 
 
 # 預覽地塊與同地形鄰居之間的亮色連線
@@ -831,9 +851,10 @@ func _draw_link(parent: Node2D, a: Vector2i, b: Vector2i, color: Color, width: f
 	var di: int = DIRS.find(b - a)
 	if di < 0:
 		return
-	# dir i 的共用邊 = 頂點 (i+5)%6 到頂點 i（本地座標，未旋轉）
-	var pa: Vector2 = _hex_vertex((di + 5) % 6)
-	var pb: Vector2 = _hex_vertex(di)
+	# DIRS[i] 的共用邊 = 頂點 (-1-i) 到頂點 (-i)（本地座標，未旋轉）
+	# 這正好對應 _dir_to_edge(i) = 5-i 這條幾何邊，兩者索引順序一致
+	var pa: Vector2 = _hex_vertex((-1 - di + 12) % 6)
+	var pb: Vector2 = _hex_vertex((-di + 12) % 6)
 	var center: Vector2 = _hex_center(a)
 	# 兩端各往外延伸一點，讓色帶跨過角落縫隙
 	var edge_dir: Vector2 = (pb - pa).normalized() * 4.0
@@ -887,22 +908,31 @@ func _unhandled_input(event: InputEvent) -> void:
 			drag_total = 0.0
 			drag_moved = false
 			if touches.size() == 1:
-				dragging = true
+				# 按在預覽地塊上 → 進入旋轉模式，不改動鏡頭
+				if _is_on_preview(event.position):
+					_begin_rotate_drag()
+				else:
+					dragging = true
 			elif touches.size() == 2:
 				dragging = false
+				rotate_drag_active = false
 				pinch_dist = _touch_distance()
 		else:
 			if touches.has(event.index) and touches.size() == 1:
-				if not drag_moved:
+				if not drag_moved and not rotate_drag_active:
 					_handle_tap(event.position) # 未超過門檻才視為點擊
 			touches.erase(event.index)
 			if touches.size() < 2:
 				pinch_dist = -1.0
 			if touches.is_empty():
 				dragging = false
+				rotate_drag_active = false
 	elif event is InputEventScreenDrag:
 		touches[event.index] = event.position
-		if touches.size() >= 2:
+		if rotate_drag_active and touches.size() == 1:
+			# 左右滑動累積 40px 轉一格，期間不拖動地圖
+			_rotate_drag_step(event.relative.x)
+		elif touches.size() >= 2:
 			var d := _touch_distance()
 			if pinch_dist > 0.0:
 				_apply_zoom(pinch_dist / d)
@@ -916,11 +946,17 @@ func _unhandled_input(event: InputEvent) -> void:
 		if event.pressed:
 			drag_total = 0.0
 			drag_moved = false
-			dragging = true
+			if _is_on_preview(event.position):
+				_begin_rotate_drag()
+			else:
+				dragging = true
 		else:
-			if not drag_moved:
+			if not drag_moved and not rotate_drag_active:
 				_handle_tap(event.position)
 			dragging = false
+			rotate_drag_active = false
+	elif event is InputEventMouseMotion and rotate_drag_active:
+		_rotate_drag_step(event.relative.x)
 	elif event is InputEventMouseMotion and dragging:
 		_move_camera(-event.relative)
 		drag_total += event.relative.length()
@@ -1033,16 +1069,27 @@ func _build_ui() -> void:
 	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	layer.add_child(root)
 
-	var box := HBoxContainer.new()
-	box.alignment = BoxContainer.ALIGNMENT_CENTER
-	box.add_theme_constant_override("separation", 14)
-	box.anchor_left = 0.0
-	box.anchor_right = 1.0
-	box.anchor_top = 1.0
-	box.anchor_bottom = 1.0
-	box.offset_top = -108.0
-	box.offset_bottom = -32.0 # 預留底部安全邊界
-	root.add_child(box)
+	# 底部操作區：金字塔排列（上 2 顆、下 3 顆）
+	var pad := VBoxContainer.new()
+	pad.alignment = BoxContainer.ALIGNMENT_CENTER
+	pad.add_theme_constant_override("separation", 8)
+	pad.anchor_left = 0.0
+	pad.anchor_right = 1.0
+	pad.anchor_top = 1.0
+	pad.anchor_bottom = 1.0
+	pad.offset_top = -188.0
+	pad.offset_bottom = -24.0 # 預留底部安全邊界
+	root.add_child(pad)
+
+	var top_row := HBoxContainer.new()
+	top_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	top_row.add_theme_constant_override("separation", 14)
+	pad.add_child(top_row)
+
+	var bottom_row := HBoxContainer.new()
+	bottom_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	bottom_row.add_theme_constant_override("separation", 14)
+	pad.add_child(bottom_row)
 
 	# 頂部 HUD
 	hud_label = Label.new()
@@ -1082,15 +1129,24 @@ func _build_ui() -> void:
 	center_btn.pressed.connect(_on_center_pressed)
 	root.add_child(center_btn)
 
-	var rotate_btn := _make_button("旋轉")
-	rotate_btn.pressed.connect(_on_rotate_pressed)
-	var place_btn := _make_button("確認放置")
-	place_btn.pressed.connect(_on_place_pressed)
-	undo_button = _make_button("復原 (%d)" % free_undo_left)
+	# 上排：返回（復原）｜替換（與保留格交換）
+	undo_button = _make_button("返回 (%d)" % free_undo_left)
 	undo_button.pressed.connect(_on_undo_pressed)
+	hold_button = _make_button("替換")
+	hold_button.pressed.connect(_on_hold_pressed)
+	for b in [undo_button, hold_button]:
+		top_row.add_child(b)
 
-	for b in [rotate_btn, place_btn, undo_button]:
-		box.add_child(b)
+	# 下排：左旋轉｜放置｜右旋轉
+	var rot_l_btn := _make_button("左旋轉")
+	rot_l_btn.pressed.connect(_on_rotate_left_pressed)
+	var place_btn := _make_button("放置")
+	place_btn.pressed.connect(_on_place_pressed)
+	var rot_r_btn := _make_button("右旋轉")
+	rot_r_btn.pressed.connect(_on_rotate_pressed)
+	for b in [rot_l_btn, place_btn, rot_r_btn]:
+		bottom_row.add_child(b)
+	_update_hold_button()
 
 	_build_next_preview(root)
 	_build_hold_preview(root)
@@ -1115,7 +1171,10 @@ func _on_mode_pressed() -> void:
 func _make_button(text: String) -> Button:
 	var b := Button.new()
 	b.text = text
-	b.custom_minimum_size = Vector2(148, 72) # 適合手指點擊
+	b.custom_minimum_size = Vector2(148, 68) # 適合手指點擊
 	b.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	b.add_theme_font_size_override("font_size", 24)
+	# 簡單直觀的灰色文字
+	b.add_theme_color_override("font_color", Color(0.88, 0.88, 0.88))
+	b.add_theme_color_override("font_disabled_color", Color(0.55, 0.55, 0.55))
 	return b
