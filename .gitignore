@@ -1,0 +1,5 @@
+# Godot 產生檔
+.godot/
+android/build/
+export_presets.cfg
+*.tmp
