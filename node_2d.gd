@@ -79,6 +79,7 @@ var result_backdrop: Control = null # 點擊卡片外部關閉用
 var last_earned := 0
 var last_extra := 0
 var last_prev_best := 0
+var daily_result_available := false # 本日已結算，可重看結算卡片
 var show_result_button: Button = null # 關掉結算卡片後可再叫出來欣賞成果
 var link_flash_tween: Tween = null
 const LINK_REST_ALPHA := 0.85 # 色帶靜置透明度（放置瞬間的黃光高亮會淡出成這個低調色帶）
@@ -182,6 +183,8 @@ func _start_round() -> void:
 	_clear_preview_links()
 	round_over = false
 	_close_result_panel()
+	if show_result_button:
+		show_result_button.visible = false # 新局不顯示「看成績」，等這局結算後再出現
 	score = 0
 	highest_score = 0
 	# 寶石是跨局的永久貨幣，不在開新局時歸零
@@ -1346,6 +1349,7 @@ func _show_result_panel(earned: int, extra: int, prev_best: int) -> void:
 	last_earned = earned
 	last_extra = extra
 	last_prev_best = prev_best
+	daily_result_available = true
 	if result_panel != null and is_instance_valid(result_panel):
 		result_panel.queue_free()
 	if result_backdrop != null and is_instance_valid(result_backdrop):
@@ -1460,7 +1464,7 @@ func _close_result_panel() -> void:
 	result_shown = false
 	# 關掉卡片後，留下一顆「看成績」；每天已結算過也還能再打開欣賞
 	if show_result_button != null:
-		show_result_button.visible = score > 0 or best_daily > 0
+		show_result_button.visible = daily_result_available
 
 
 func _on_result_again() -> void:
