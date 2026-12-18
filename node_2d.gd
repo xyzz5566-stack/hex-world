@@ -62,6 +62,9 @@ const DRAG_THRESHOLD := 10.0 # 位移門檻：超過即視為拖曳
 const ZOOM_MIN := 0.5
 const ZOOM_MAX := 2.0
 var rotate_drag_active := false
+var rotate_drag_moved := false # 這次拖曳是否真的轉過格
+var last_tap_coord := Vector2i(99999, 99999) # 上次點擊的格（連點判斷用）
+var last_tap_ms := 0
 var rotate_drag_accum := 0.0
 var dragging := false
 var drag_moved := false
@@ -652,6 +655,7 @@ func _on_rotate_left_pressed() -> void:
 # 按住預覽地塊左右拖曳：每位移約 40px 轉一格
 func _begin_rotate_drag() -> void:
 	rotate_drag_active = true
+	rotate_drag_moved = false
 	rotate_drag_accum = 0.0
 	dragging = false
 	drag_moved = true # 避免放開時誤判成點擊
@@ -661,8 +665,10 @@ func _rotate_drag_step(dx: float) -> void:
 	rotate_drag_accum += dx
 	var need: float = _rotate_drag_threshold()
 	while absf(rotate_drag_accum) >= need:
-		var step: int = 1 if rotate_drag_accum > 0.0 else -1
+		# 往右拖 → 扇形順時針（旋轉索引 -1），與畫面直覺一致
+		var step: int = -1 if rotate_drag_accum > 0.0 else 1
 		rotate_drag_accum -= float(step) * need
+		rotate_drag_moved = true
 		_rotate_preview(step)
 		# 轉完後匹配數變了，重算下一格門檻（磁吸阻力）
 		need = _rotate_drag_threshold()
@@ -770,14 +776,12 @@ func _on_place_pressed() -> void:
 func _on_hold_pressed() -> void:
 	# 開局第 1 塊就先按替換：還沒有預覽地塊時，改把待放內容送進閒置格
 	if preview_tile == null or not is_instance_valid(preview_tile):
-		# 尚未點地圖叫出預覽：只要還有待放/下一塊就能先塞進保留格
+		# 尚未叫出預覽地塊：把「下一塊」移入保留格，再用袋子補抽新的下一塊
+		# 絕不自行隨機生成方塊塞進保留格
 		if hold_sectors.is_empty():
-			var src: Array = pending_preview if not pending_preview.is_empty() else next_sectors
-			if src.is_empty():
+			if next_sectors.is_empty():
 				return
-			hold_sectors = src
-			if pending_preview.is_empty():
-				pending_preview = next_sectors
+			hold_sectors = next_sectors
 			next_sectors = _draw_sectors()
 			pending_preview = next_sectors.duplicate()
 			_refresh_next_preview()
@@ -1100,7 +1104,7 @@ func _unhandled_input(event: InputEvent) -> void:
 				pinch_dist = _touch_distance()
 		else:
 			if touches.has(event.index) and touches.size() == 1:
-				if not drag_moved and not rotate_drag_active:
+				if not drag_moved or (rotate_drag_active and not rotate_drag_moved):
 					_handle_tap(event.position) # 未超過門檻才視為點擊
 			touches.erase(event.index)
 			if touches.size() < 2:
@@ -1132,7 +1136,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			else:
 				dragging = true
 		else:
-			if not drag_moved and not rotate_drag_active:
+			if not drag_moved or (rotate_drag_active and not rotate_drag_moved):
 				_handle_tap(event.position)
 			dragging = false
 			rotate_drag_active = false
@@ -1177,6 +1181,15 @@ func _handle_tap(pos: Vector2) -> void:
 		return # 已有地塊，忽略
 	if not _is_legal_spot(coord):
 		return # 只能接在既有地塊旁
+	var now := Time.get_ticks_msec()
+	# 連點兩下放置：同一格、間隔 0.35 秒內，且該格已有預覽地塊
+	if preview_tile != null and preview_coord == coord and last_tap_coord == coord 			and now - last_tap_ms <= 350:
+		last_tap_coord = Vector2i(99999, 99999) # 清掉，避免第三次點擊再觸發
+		last_tap_ms = 0
+		_on_place_pressed()
+		return
+	last_tap_coord = coord
+	last_tap_ms = now
 	_show_preview(coord)
 
 
