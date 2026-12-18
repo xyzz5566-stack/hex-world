@@ -727,11 +727,15 @@ func _preview_match_count() -> int:
 	return m
 
 
-# 觸點是否落在目前預覽地塊上
+# 觸點是否落在目前預覽地塊上（用距離判定，比格座標比對寬容）
 func _is_on_preview(pos: Vector2) -> bool:
 	if preview_tile == null or not is_instance_valid(preview_tile):
 		return false
-	return _pixel_to_hex(_screen_to_world(pos)) == preview_coord
+	var world: Vector2 = _screen_to_world(pos)
+	if _pixel_to_hex(world) == preview_coord:
+		return true
+	# 邊緣誤差容許：離預覽中心 1.15 倍外接半徑內都算按在它身上
+	return world.distance_to(_hex_center(preview_coord)) <= HEX_SIZE * 1.15
 
 
 func _on_place_pressed() -> void:
