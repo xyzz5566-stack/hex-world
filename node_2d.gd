@@ -2,16 +2,16 @@ extends Node2D
 # 無限六邊形拼接：純觸控操作，底部按鈕取代所有鍵盤輸入
 
 const HEX_SIZE := 60.0 # 六邊形外接圓半徑（Pointy-top）
-const ISO_Y := 0.62 # 斜視壓扁係數（偽 2.5D）
-const BASE_DEPTH := 14.0 # 底座厚度
+const ISO_Y := 0.56 # 斜視壓扁係數（偽 2.5D，對齊參考圖的近等角視角）
+const BASE_DEPTH := 11.0 # 底座厚度（視角壓平後收薄，避免側面過重）
 const DIRS := [Vector2i(1, 0), Vector2i(1, -1), Vector2i(0, -1), Vector2i(-1, 0), Vector2i(-1, 1), Vector2i(0, 1)]
 
 enum Terrain { CITY, FOREST, LAKE }
 
 const TERRAIN_COLORS := [
-	Color(0.36, 0.46, 0.57), # CITY 灰藍
-	Color(0.18, 0.42, 0.25), # FOREST 森林綠
-	Color(0.18, 0.55, 0.75), # LAKE 湖水藍
+	Color(0.72, 0.63, 0.47), # CITY 暖土黃（城市＝旱地＋建築）
+	Color(0.22, 0.52, 0.24), # FOREST 飽和森林綠
+	Color(0.16, 0.55, 0.85), # LAKE 高飽和湖水藍
 ]
 const TERRAIN_SHORT := ["C", "F", "L"]
 
@@ -22,10 +22,12 @@ const STYLE_NAMES := [
 	["冰湖", "藍湖"],
 ]
 # 風格色調（乘上地形基色做微調）
+# 只做 ±6% 的明度／色溫偏移：地形色相鎖死，否則「冬雪森林」會像冰湖、
+# 「美式摩天樓」會像湖泊，配對辨識度直接崩掉。風格差異交給 props 表現。
 const STYLE_TINTS := [
-	[Color(0.95, 0.74, 0.56), Color(0.86, 0.87, 0.92), Color(0.62, 0.75, 0.95)],
-	[Color(1.0, 0.62, 0.28), Color(0.95, 0.78, 0.86), Color(0.84, 0.93, 1.0)],
-	[Color(0.78, 0.93, 1.0), Color(0.36, 0.62, 0.95)],
+	[Color(1.00, 0.97, 0.92), Color(0.98, 0.98, 1.00), Color(0.96, 0.97, 1.00)],
+	[Color(1.00, 0.96, 0.90), Color(0.96, 1.00, 0.95), Color(0.94, 0.98, 1.00)],
+	[Color(0.94, 0.99, 1.00), Color(0.97, 1.00, 1.00)],
 ]
 
 var grid_data := {} # { Vector2i: { terrain, rotation, node, match_count } }
@@ -70,6 +72,31 @@ var rotate_drag_accum := 0.0
 var dragging := false
 var drag_moved := false
 var drag_total := 0.0
+var restart_button: Button = null # 左上角重開（每日挑戰卡關用）
+var result_panel: Control = null # 每日挑戰結算卡片
+var result_shown := false
+var ui_root: Control = null # UI 根層（結算卡片掛這裡）
+var daily_gem_day := 0 # 每日寶石結算對應的日期種子（同一天只結算一次）
+var daily_gem_earned := 0 # 該日已領的每日寶石（重玩只補差額，不重複發）
+var best_daily := 0 # 每日挑戰歷史最高分（存檔）
+var daily_cleared := 0 # 每日挑戰完成次數（存檔）
+var round_milestone_awarded := 0 # 本局已發放的里程碑段數
+const SAVE_PATH := "user://hexworld_save.cfg"
+
+# ---- 音效（程式合成 wav，無版權問題）----
+const SFX_DIR := "res://assets/sfx/"
+var sfx := {} # name -> AudioStream
+var sfx_player: AudioStreamPlayer = null
+var muted := false
+var mute_button: Button = null
+
+# ---- 經濟設定（可調；目標：無課約 20 天買到一個新外觀）----
+const GEM_DAILY_BASE := 10 # 完成每日挑戰的基本寶石
+const GEM_DAILY_SCORE_DIV := 350 # 每 350 分多 1 顆
+const GEM_DAILY_CAP := 20 # 單日上限
+const GEM_MILESTONE_STEP := 1000 # 每 1000 分里程碑
+const GEM_MILESTONE_REWARD := 2 # 每個里程碑給的寶石
+const SKIN_PRICE := 280 # 單一外觀售價（約等於 20 天無課產量）
 var touches := {} # 手指 index -> 螢幕座標
 var pinch_dist := -1.0
 
@@ -111,7 +138,10 @@ func _ready() -> void:
 	edge_links.name = "EdgeLinks"
 	add_child(edge_links)
 	_apply_ui_font()
+	_load_progress()
 	_build_ui()
+	_init_sfx()
+	_init_bgm()
 	_start_round()
 
 
@@ -144,9 +174,11 @@ func _start_round() -> void:
 	preview_tile = null
 	_clear_preview_links()
 	round_over = false
+	_close_result_panel()
 	score = 0
 	highest_score = 0
-	gems = 0
+	# 寶石是跨局的永久貨幣，不在開新局時歸零
+	round_milestone_awarded = 0
 	free_undo_left = 5
 	if undo_button:
 		undo_button.text = "返回 (%d)" % free_undo_left
@@ -482,7 +514,7 @@ func _redraw_sectors(fan: Node2D, sectors: Array, rotation: int, with_props := t
 		fan.add_child(poly)
 		if with_props:
 			# 四邊形質心往內縮一點，讓小物件站在扇形地面上
-			var centroid := (v1 + v2 + v3) / 4.0 * 0.82
+			var centroid := (v1 + v2 + v3) / 4.0 * 0.88
 			_add_sector_props(fan, k, int(sectors[k]), centroid)
 
 
@@ -752,6 +784,7 @@ func _update_directional_rotation(world_pos: Vector2) -> void:
 	if fan:
 		_redraw_sectors(fan, preview_sectors, preview_rotation)
 	_refresh_preview_links()
+	_play_sfx("rotate", 1.0, -12.0)
 
 
 func _update_dir_rotation_from_screen(pos: Vector2) -> void:
@@ -831,16 +864,21 @@ func _on_place_pressed() -> void:
 		pop_text = "%d連 +%d!" % [matched, gained]
 		pop_col = Color(1, 0.84, 0.30)
 	_float_score(coord, pop_text, pop_col)
+	_play_sfx("place", randf_range(0.96, 1.04), -4.0)
+	if matched >= 6:
+		_play_sfx("perfect", 1.0, -1.0)
+	elif matched >= 3:
+		_play_sfx("combo", 1.0 + 0.06 * float(matched - 3), -3.0)
 	# 免費復原固定每局 5 次，不因連擊增減
 	if score > highest_score:
 		highest_score = score
-	# 每 100 分 1 顆寶石（以歷史最高分計算，復原不會重複刷）
-	gems = int(highest_score / 100.0)
+	_check_score_milestone(coord)
 	if is_daily_mode:
 		tiles_left -= 1
 		if tiles_left <= 0:
 			round_over = true
 			print("本局結束：每日 60 格已用盡，總分 %d" % score)
+			_settle_daily()
 	_recalculate_tile_and_neighbors(coord, true)
 	_draw_edge_links()
 	# 同步右下「下一塊」與左下「保留格」預覽
@@ -1003,10 +1041,22 @@ func _recalculate_tile_and_neighbors(coord: Vector2i, animate: bool) -> void:
 		_set_label(node, secs, count)
 		if animate and count > old:
 			_pop(node)
+			if count >= 5 and node != null and is_instance_valid(node):
+				_flash_node(node, Color(1.0, 0.98, 0.72))
 			if count >= 6:
 				print("六邊全連！ 於 %s" % str(c))
 			elif count >= 2:
 				print("連線提升 Lv.%d 於 %s" % [count, str(c)])
+
+
+# 高連擊（5～6 邊）閃一下：短促亮起再回落，不做持續閃爍避免視覺疲勞
+func _flash_node(node: Node2D, col: Color) -> void:
+	var prev: Color = node.modulate
+	node.modulate = col
+	var tw := create_tween()
+	tw.tween_property(node, "modulate", prev, 0.28).set_trans(Tween.TRANS_SINE)
+
+
 func _pop(node: Node2D) -> void:
 	if node == null or not is_instance_valid(node):
 		return
@@ -1068,6 +1118,7 @@ func _refresh_preview_links() -> void:
 	if preview_tile == null:
 		return
 	var entry := {"sectors": preview_sectors, "rotation": preview_rotation}
+	var hits: int = 0
 	for i in 6:
 		var nb: Vector2i = preview_coord + DIRS[i]
 		if not grid_data.has(nb):
@@ -1075,7 +1126,11 @@ func _refresh_preview_links() -> void:
 		var mine: int = _sector_terrain_at(entry, _dir_to_edge(i))
 		var theirs: int = _sector_terrain_at(grid_data[nb], _dir_to_edge((i + 3) % 6))
 		if mine == theirs:
-			_draw_link(preview_links, preview_coord, nb, Color(1, 1, 0.6, 0.95), 6.0)
+			hits += 1
+			# 預覽連線也加底描邊，並隨命中數變粗，讓「這一轉有幾條」一眼可見
+			var w: float = 8.0 + float(hits) * 1.5
+			_draw_link(preview_links, preview_coord, nb, Color(0.35, 0.25, 0.0, 0.8), w + 4.0)
+			_draw_link(preview_links, preview_coord, nb, Color(1.0, 0.97, 0.55, 1.0), w)
 func _clear_preview_links() -> void:
 	if preview_links == null:
 		return
@@ -1175,9 +1230,309 @@ func _draw_edge_links() -> void:
 			var t2: int = _sector_terrain_at(grid_data[nb], _dir_to_edge((i + 3) % 6))
 			if t1 != t2:
 				continue
-			var col: Color = _terrain_color(t1).lightened(0.12)
-			col.a = 0.85
-			_draw_link(edge_links, coord, nb, col, 7.0)
+			# 色帶做得更顯眼：亮色主體 + 深色底描邊，並依相鄰匹配數加粗
+			var t1_matches: int = int(grid_data[coord].get("match_count", 0))
+			var width: float = 9.0 + float(mini(t1_matches, 6)) * 1.2
+			var col: Color = _terrain_color(t1).lightened(0.42)
+			col.a = 0.95
+			var under: Color = _terrain_color(t1).darkened(0.62)
+			under.a = 0.85
+			_draw_link(edge_links, coord, nb, under, width + 4.5)
+			_draw_link(edge_links, coord, nb, col, width)
+
+
+# ---------- 寶石與每日結算 ----------
+
+# 分數里程碑：每 GEM_MILESTONE_STEP 分發一次寶石，一局只發一次不重複
+func _check_score_milestone(at: Vector2i) -> void:
+	var reached: int = int(score / float(GEM_MILESTONE_STEP))
+	while round_milestone_awarded < reached:
+		round_milestone_awarded += 1
+		gems += GEM_MILESTONE_REWARD
+		_float_score(at, "里程碑 +%d 寶石" % GEM_MILESTONE_REWARD, Color(0.55, 0.95, 1.0), 0.15)
+		_save_progress()
+
+
+# 每日挑戰結束：計算評價與寶石，跳出結算卡片
+func _settle_daily() -> void:
+	if result_shown:
+		return
+	result_shown = true
+	# 每日寶石：基本 + 分數加成，上限 GEM_DAILY_CAP；同一天重玩只取較好的一次結算
+	var earned: int = mini(GEM_DAILY_BASE + int(score / float(GEM_DAILY_SCORE_DIV)), GEM_DAILY_CAP)
+	var prev_best: int = best_daily
+	if score > best_daily:
+		best_daily = score
+	var first_today: bool = daily_gem_day != daily_seed
+	if first_today:
+		daily_gem_day = daily_seed # 新的一天，重新計算可領額度
+		daily_gem_earned = 0
+	var extra: int = maxi(earned - daily_gem_earned, 0)
+	gems += extra
+	daily_gem_earned = maxi(daily_gem_earned, earned)
+	if first_today:
+		daily_cleared += 1 # 同一天重玩不重複計次
+	_save_progress()
+	_show_result_panel(earned, extra, prev_best)
+	_update_hud()
+
+
+# 依分數給評等（門檻以每日 60 塊的實測分佈調整）
+func _daily_grade(total: int) -> Array:
+	if total >= 2400:
+		return ["S", Color(1.0, 0.86, 0.28), "完美規劃"]
+	if total >= 1800:
+		return ["A", Color(0.62, 1.0, 0.72), "優秀"]
+	if total >= 1200:
+		return ["B", Color(0.62, 0.86, 1.0), "不錯"]
+	if total >= 600:
+		return ["C", Color(0.85, 0.85, 0.85), "還行"]
+	return ["D", Color(0.80, 0.66, 0.60), "再試一次"]
+
+
+func _show_result_panel(earned: int, extra: int, prev_best: int) -> void:
+	if ui_root == null:
+		return
+	if result_panel != null and is_instance_valid(result_panel):
+		result_panel.queue_free()
+	var grade: Array = _daily_grade(score)
+	var panel := PanelContainer.new()
+	panel.name = "ResultPanel"
+	# 置中：用明確 offsets，避免 PRESET_CENTER 在 size 尚未計算時偏掉
+	panel.anchor_left = 0.5
+	panel.anchor_right = 0.5
+	panel.anchor_top = 0.5
+	panel.anchor_bottom = 0.5
+	panel.offset_left = -230.0
+	panel.offset_right = 230.0
+	panel.offset_top = -225.0
+	panel.offset_bottom = 225.0
+	panel.custom_minimum_size = Vector2(460, 450)
+	panel.mouse_filter = Control.MOUSE_FILTER_STOP # 擋住底下觸控
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color(0.09, 0.10, 0.13, 0.96)
+	style.border_color = Color(1, 0.86, 0.45, 0.9)
+	style.set_border_width_all(3)
+	style.set_corner_radius_all(18)
+	style.set_content_margin_all(24)
+	panel.add_theme_stylebox_override("panel", style)
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 10)
+	panel.add_child(box)
+
+	var title := Label.new()
+	title.text = "每日挑戰 完成"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.add_theme_font_size_override("font_size", 30)
+	box.add_child(title)
+
+	var gl := Label.new()
+	gl.text = grade[0]
+	gl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	gl.add_theme_font_size_override("font_size", 64)
+	var grade_col: Color = grade[1]
+	gl.add_theme_color_override("font_color", grade_col)
+	box.add_child(gl)
+
+	var nl := Label.new()
+	nl.text = str(grade[2])
+	nl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	nl.add_theme_font_size_override("font_size", 20)
+	box.add_child(nl)
+
+	var sep := HSeparator.new()
+	box.add_child(sep)
+
+	var sl := Label.new()
+	sl.text = "總分 %d　（最佳 %d）\n寶石 +%d　（累積 %d）" % [score, best_daily, extra, gems]
+	sl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	sl.add_theme_font_size_override("font_size", 20)
+	box.add_child(sl)
+	if prev_best > 0 and score > prev_best:
+		var bl := Label.new()
+		bl.text = "新紀錄！（前次 %d）" % prev_best
+		bl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		bl.add_theme_color_override("font_color", Color(1, 0.88, 0.4))
+		bl.add_theme_font_size_override("font_size", 18)
+		box.add_child(bl)
+
+	box.add_child(HSeparator.new())
+	var row := HBoxContainer.new()
+	row.alignment = BoxContainer.ALIGNMENT_CENTER
+	row.add_theme_constant_override("separation", 12)
+	box.add_child(row)
+	var again := Button.new()
+	again.text = "再試一次"
+	again.custom_minimum_size = Vector2(170, 62)
+	again.add_theme_font_size_override("font_size", 22)
+	again.pressed.connect(_on_result_again)
+	row.add_child(again)
+	var swap := Button.new()
+	swap.text = "無限模式"
+	swap.custom_minimum_size = Vector2(170, 62)
+	swap.add_theme_font_size_override("font_size", 22)
+	swap.pressed.connect(_on_result_to_infinite)
+	row.add_child(swap)
+
+	ui_root.add_child(panel)
+	result_panel = panel
+
+
+func _close_result_panel() -> void:
+	if result_panel != null and is_instance_valid(result_panel):
+		result_panel.queue_free()
+	result_panel = null
+	result_shown = false
+
+
+func _on_result_again() -> void:
+	_close_result_panel()
+	_discard_current_board()
+	_start_round()
+	_draw_edge_links()
+
+
+func _on_result_to_infinite() -> void:
+	_close_result_panel()
+	# 每日已結算完，直接丟棄該盤面；下次切回每日會用同日 seed 重開
+	_discard_current_board()
+	is_daily_mode = false
+	if mode_states.has(false):
+		_load_mode_state(false)
+	else:
+		_start_round()
+
+
+# 左上角重開：不用等結算，隨時可以放棄本局重來（同 seed）
+func _on_restart_pressed() -> void:
+	_close_result_panel()
+	_discard_current_board()
+	round_over = false
+	_start_round()
+	_draw_edge_links()
+	print("已重新開始本局")
+
+
+# 丟棄當前盤面（含節點）與該模式快照，讓 _start_round 從乾淨狀態重建
+func _discard_current_board() -> void:
+	for c in grid_data.keys():
+		var n: Node2D = grid_data[c]["node"]
+		if is_instance_valid(n):
+			n.queue_free()
+	if preview_tile != null and is_instance_valid(preview_tile):
+		preview_tile.queue_free()
+	preview_tile = null
+	_clear_preview_links()
+	mode_states.erase(is_daily_mode)
+	grid_data = {}
+	place_order = []
+	pending_preview = []
+	hold_sectors = []
+
+
+func _save_progress() -> void:
+	var cf := ConfigFile.new()
+	cf.set_value("progress", "gems", gems)
+	cf.set_value("progress", "best_daily", best_daily)
+	cf.set_value("progress", "daily_cleared", daily_cleared)
+	cf.set_value("progress", "daily_gem_day", daily_gem_day)
+	cf.set_value("progress", "daily_gem_earned", daily_gem_earned)
+	cf.set_value("audio", "muted", muted)
+	cf.save(SAVE_PATH)
+
+
+func _load_progress() -> void:
+	var cf := ConfigFile.new()
+	if cf.load(SAVE_PATH) != OK:
+		return
+	gems = int(cf.get_value("progress", "gems", 0))
+	best_daily = int(cf.get_value("progress", "best_daily", 0))
+	daily_cleared = int(cf.get_value("progress", "daily_cleared", 0))
+	daily_gem_day = int(cf.get_value("progress", "daily_gem_day", 0))
+	daily_gem_earned = int(cf.get_value("progress", "daily_gem_earned", 0))
+	muted = bool(cf.get_value("audio", "muted", false))
+
+
+# ---------- 音效 ----------
+
+func _init_sfx() -> void:
+	sfx_player = AudioStreamPlayer.new()
+	sfx_player.bus = "Master"
+	add_child(sfx_player)
+	for n in ["place", "rotate", "combo", "perfect"]:
+		var path := SFX_DIR + n + ".wav"
+		var st: AudioStream = null
+		if ResourceLoader.exists(path):
+			# 正常路徑：走匯入管線產生的 AudioStreamWAV
+			st = load(path) as AudioStream
+		elif FileAccess.file_exists(path):
+			# 保險：匯入檔缺失時直接從原始 wav 位元組解碼，避免整套音效啞掉
+			var bytes := FileAccess.get_file_as_bytes(path)
+			if not bytes.is_empty():
+				var raw := AudioStreamWAV.new()
+				if raw.load_from_buffer(bytes) == OK:
+					st = raw
+		if st != null:
+			sfx[n] = st
+	if mute_button:
+		mute_button.text = "音效：關" if muted else "音效：開"
+
+
+func _play_sfx(key: String, pitch := 1.0, volume_db := 0.0) -> void:
+	if muted or not sfx.has(key):
+		return
+	if sfx_player == null or not is_instance_valid(sfx_player):
+		return
+	sfx_player.stream = sfx[key] as AudioStream
+	sfx_player.pitch_scale = pitch
+	sfx_player.volume_db = volume_db
+	sfx_player.play()
+
+
+func _on_mute_pressed() -> void:
+	muted = not muted
+	if mute_button:
+		mute_button.text = "音效：關" if muted else "音效：開"
+	_save_progress()
+
+
+# ---------- 背景音樂（白噪音播放窗口）----------
+# 把 .ogg / .wav 放進 assets/bgm/ 就會隨機輪播；目錄為空則靜音，不會報錯。
+const BGM_DIR := "res://assets/bgm/"
+var bgm_player: AudioStreamPlayer = null
+var bgm_list: Array[String] = []
+var bgm_index := -1
+
+
+func _init_bgm() -> void:
+	bgm_player = AudioStreamPlayer.new()
+	bgm_player.volume_db = -16.0
+	add_child(bgm_player)
+	bgm_player.finished.connect(_next_bgm)
+	var dir := DirAccess.open(BGM_DIR)
+	if dir == null:
+		return
+	for f in dir.get_files():
+		var low := f.to_lower()
+		if low.ends_with(".ogg") or low.ends_with(".wav") or low.ends_with(".mp3"):
+			bgm_list.append(BGM_DIR + f)
+	if bgm_list.is_empty():
+		return
+	bgm_list.sort()
+	_next_bgm()
+
+
+func _next_bgm() -> void:
+	if bgm_list.is_empty() or bgm_player == null:
+		return
+	bgm_index = (bgm_index + 1) % bgm_list.size()
+	var st := load(bgm_list[bgm_index]) as AudioStream
+	if st == null:
+		return
+	bgm_player.stream = st
+	bgm_player.play()
+
+
 # ---------- 觸控輸入：拖曳、縮放、點擊 ----------
 
 func _screen_to_world(pos: Vector2) -> Vector2:
@@ -1365,6 +1720,7 @@ func _build_ui() -> void:
 	root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	layer.add_child(root)
+	ui_root = root
 
 	# 底部操作區：金字塔排列（上 2 顆、下 3 顆）
 	var pad := VBoxContainer.new()
@@ -1426,6 +1782,32 @@ func _build_ui() -> void:
 	center_btn.pressed.connect(_on_center_pressed)
 	root.add_child(center_btn)
 
+	# 左上角：隨時重開本局（挑戰模式卡關時不用等結算）
+	restart_button = Button.new()
+	restart_button.text = "重開"
+	restart_button.anchor_left = 0.0
+	restart_button.anchor_right = 0.0
+	restart_button.offset_left = 20.0
+	restart_button.offset_right = 116.0
+	restart_button.offset_top = 26.0
+	restart_button.offset_bottom = 78.0
+	restart_button.add_theme_font_size_override("font_size", 20)
+	restart_button.pressed.connect(_on_restart_pressed)
+	root.add_child(restart_button)
+
+	# 音效開關（右上、回中心之下）
+	mute_button = Button.new()
+	mute_button.text = "音效：開"
+	mute_button.anchor_left = 1.0
+	mute_button.anchor_right = 1.0
+	mute_button.offset_left = -140.0
+	mute_button.offset_right = -20.0
+	mute_button.offset_top = 138.0
+	mute_button.offset_bottom = 182.0
+	mute_button.add_theme_font_size_override("font_size", 18)
+	mute_button.pressed.connect(_on_mute_pressed)
+	root.add_child(mute_button)
+
 	# 上排：返回（復原）｜替換（與保留格交換）
 	undo_button = _make_button("返回 (%d)" % free_undo_left)
 	undo_button.pressed.connect(_on_undo_pressed)
@@ -1461,6 +1843,8 @@ func _update_hud() -> void:
 
 func _on_mode_pressed() -> void:
 	# 先把目前模式的盤面完整存下，再切到目標模式
+	_close_result_panel()
+	round_over = false
 	_save_mode_state(is_daily_mode)
 	var target: bool = not is_daily_mode
 	is_daily_mode = target
@@ -1489,7 +1873,9 @@ func _save_mode_state(mode: bool) -> void:
 		"place_order": place_order.duplicate(),
 		"score": score,
 		"highest_score": highest_score,
-		"gems": gems,
+		"round_milestone_awarded": round_milestone_awarded,
+		"daily_gem_earned": daily_gem_earned,
+		"daily_gem_day": daily_gem_day,
 		"tiles_left": tiles_left,
 		"round_over": round_over,
 		"free_undo_left": free_undo_left,
@@ -1522,7 +1908,9 @@ func _load_mode_state(mode: bool) -> void:
 	place_order = st["place_order"]
 	score = int(st["score"])
 	highest_score = int(st["highest_score"])
-	gems = int(st["gems"])
+	round_milestone_awarded = int(st.get("round_milestone_awarded", 0))
+	daily_gem_earned = int(st.get("daily_gem_earned", 0))
+	daily_gem_day = int(st.get("daily_gem_day", 0))
 	tiles_left = int(st["tiles_left"])
 	round_over = bool(st["round_over"])
 	free_undo_left = int(st["free_undo_left"])
@@ -1561,7 +1949,22 @@ func _make_button(text: String) -> Button:
 	b.custom_minimum_size = Vector2(148, 68) # 適合手指點擊
 	b.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	b.add_theme_font_size_override("font_size", 24)
-	# 簡單直觀的灰色文字
-	b.add_theme_color_override("font_color", Color(0.88, 0.88, 0.88))
+	b.add_theme_color_override("font_color", Color(0.97, 0.95, 0.90))
 	b.add_theme_color_override("font_disabled_color", Color(0.55, 0.55, 0.55))
+	b.add_theme_color_override("font_hover_color", Color(1, 1, 1))
+	# 暖色木質按鈕：圓角 + 深色描邊，貼近參考圖的 UI 質感
+	var normal := StyleBoxFlat.new()
+	normal.bg_color = Color(0.30, 0.24, 0.17, 0.96)
+	normal.border_color = Color(0.72, 0.60, 0.40, 0.95)
+	normal.set_border_width_all(2)
+	normal.set_corner_radius_all(14)
+	normal.set_content_margin_all(6)
+	var hover := normal.duplicate() as StyleBoxFlat
+	hover.bg_color = Color(0.38, 0.31, 0.22, 0.98)
+	var pressed := normal.duplicate() as StyleBoxFlat
+	pressed.bg_color = Color(0.22, 0.17, 0.12, 0.98)
+	b.add_theme_stylebox_override("normal", normal)
+	b.add_theme_stylebox_override("hover", hover)
+	b.add_theme_stylebox_override("pressed", pressed)
+	b.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
 	return b
