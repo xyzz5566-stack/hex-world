@@ -1327,7 +1327,7 @@ func _show_result_panel(earned: int, extra: int, prev_best: int) -> void:
 	box.add_child(title)
 
 	var gl := Label.new()
-	gl.text = grade[0]
+	gl.text = str(grade[0])
 	gl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	gl.add_theme_font_size_override("font_size", 64)
 	var grade_col: Color = grade[1]
@@ -1460,7 +1460,8 @@ func _init_sfx() -> void:
 	sfx_player.bus = "Master"
 	add_child(sfx_player)
 	for n in ["place", "rotate", "combo", "perfect"]:
-		var path := SFX_DIR + n + ".wav"
+		var key: String = str(n)
+		var path: String = SFX_DIR + key + ".wav"
 		var st: AudioStream = null
 		if ResourceLoader.exists(path):
 			# 正常路徑：走匯入管線產生的 AudioStreamWAV
@@ -1473,7 +1474,7 @@ func _init_sfx() -> void:
 				if raw.load_from_buffer(bytes) == OK:
 					st = raw
 		if st != null:
-			sfx[n] = st
+			sfx[key] = st
 	if mute_button:
 		mute_button.text = "音效：關" if muted else "音效：開"
 
