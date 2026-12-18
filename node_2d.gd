@@ -1142,6 +1142,9 @@ func _refresh_preview_links() -> void:
 func _clear_preview_links() -> void:
 	if preview_links == null:
 		return
+	# 進行中的淡出 tween 必須先停，否則它會把剛畫好的預覽連線又拉到 alpha 0
+	if link_flash_tween != null and link_flash_tween.is_valid():
+		link_flash_tween.kill()
 	for c in preview_links.get_children():
 		c.queue_free()
 	preview_links.modulate.a = 1.0
