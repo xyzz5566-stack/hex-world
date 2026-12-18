@@ -2,6 +2,8 @@ extends Node2D
 # 無限六邊形拼接：純觸控操作，底部按鈕取代所有鍵盤輸入
 
 const HEX_SIZE := 60.0 # 六邊形外接圓半徑（Pointy-top）
+const ISO_Y := 0.62 # 斜視壓扁係數（偽 2.5D）
+const BASE_DEPTH := 14.0 # 底座厚度
 const DIRS := [Vector2i(1, 0), Vector2i(1, -1), Vector2i(0, -1), Vector2i(-1, 0), Vector2i(-1, 1), Vector2i(0, 1)]
 
 enum Terrain { CITY, FOREST, LAKE }
@@ -32,7 +34,7 @@ var place_order: Array[Vector2i] = []
 var preview_tile: Node2D = null
 var preview_coord := Vector2i.ZERO
 var preview_rotation := 0
-var preview_terrain := 0
+var preview_sectors: Array = []
 
 var free_undo_left := 5
 var undo_button: Button = null
@@ -130,17 +132,52 @@ func _roll_styles() -> void:
 
 
 func _place_initial(coord: Vector2i, terrain: int) -> void:
+	var secs: Array = [terrain, terrain, terrain]
+	var node := _make_tile(coord, secs, 0)
 	grid_data[coord] = {
 		"terrain": terrain,
 		"rotation": 0,
-		"node": _make_tile(coord, terrain, 0),
+		"node": node,
 		"match_count": 0,
 		"score": 0,
+		"sectors": secs,
 	}
-
-
+	_set_label(node, secs, 0)
 func _next_terrain() -> int:
 	return rng.randi() % 3
+
+
+# 3 個扇形各自隨機抽地形（可重複、可全同）
+func _random_sectors() -> Array:
+	return [_next_terrain(), _next_terrain(), _next_terrain()]
+
+
+# 方向索引 -> 幾何邊索引（Pointy-top：E,NE,NW,W,SW,SE 對應 5,4,3,2,1,0）
+func _dir_to_edge(dir_idx: int) -> int:
+	return 5 - dir_idx
+
+
+# 旋轉後，幾何邊 geo_edge 由本地哪個扇形負責（每 2 邊一個扇形）
+func _sector_terrain_at(entry: Dictionary, geo_edge: int) -> int:
+	var secs: Array = entry["sectors"]
+	var rot: int = int(entry["rotation"])
+	var local_edge: int = (geo_edge - rot + 6) % 6
+	return int(secs[int(local_edge / 2)])
+
+
+# 該格 6 邊中，與鄰居扇形地形相符的邊數
+func _count_edge_matches(coord: Vector2i) -> int:
+	if not grid_data.has(coord):
+		return 0
+	var entry: Dictionary = grid_data[coord]
+	var m := 0
+	for i in 6:
+		var nb: Vector2i = coord + DIRS[i]
+		if not grid_data.has(nb):
+			continue
+		if _sector_terrain_at(entry, _dir_to_edge(i)) == _sector_terrain_at(grid_data[nb], _dir_to_edge((i + 3) % 6)):
+			m += 1
+	return m
 
 
 # 地形最終色：基色 × 本局風格色調（明確回傳 Color，避免型別推斷失敗）
@@ -153,12 +190,19 @@ func _terrain_color(terrain: int) -> Color:
 # ---------- 座標換算 ----------
 
 func _hex_to_pixel(c: Vector2i) -> Vector2:
-	return Vector2(HEX_SIZE * sqrt(3.0) * (c.x + c.y * 0.5), HEX_SIZE * 1.5 * c.y)
+	var p := Vector2(HEX_SIZE * sqrt(3.0) * (c.x + c.y * 0.5), HEX_SIZE * 1.5 * c.y)
+	return _flatten(p)
+
+
+# 只壓扁 Y，做出斜視角
+func _flatten(p: Vector2) -> Vector2:
+	return Vector2(p.x, p.y * ISO_Y)
 
 
 func _pixel_to_hex(p: Vector2) -> Vector2i:
-	var q := (sqrt(3.0) / 3.0 * p.x - p.y / 3.0) / HEX_SIZE
-	var r := (2.0 / 3.0 * p.y) / HEX_SIZE
+	var up := Vector2(p.x, p.y / ISO_Y) # 先還原壓扁的 Y
+	var q := (sqrt(3.0) / 3.0 * up.x - up.y / 3.0) / HEX_SIZE
+	var r := (2.0 / 3.0 * up.y) / HEX_SIZE
 	return _axial_round(q, r)
 
 
@@ -182,20 +226,48 @@ func _axial_round(qf: float, rf: float) -> Vector2i:
 func _hex_points() -> PackedVector2Array:
 	var pts := PackedVector2Array()
 	for i in 6:
-		var a := deg_to_rad(60.0 * i + 30.0) # Pointy-top
-		pts.append(Vector2(cos(a), sin(a)) * HEX_SIZE)
+		var a := deg_to_rad(60.0 * i + 30.0) # Pointy-top 頂點
+		pts.append(_flatten(Vector2(cos(a), sin(a)) * HEX_SIZE))
 	return pts
 
 
-func _make_tile(coord: Vector2i, terrain: int, rotation: int) -> Node2D:
+# 第 i 個頂點（已壓扁）
+func _hex_vertex(i: int) -> Vector2:
+	var a := deg_to_rad(60.0 * i + 30.0)
+	return _flatten(Vector2(cos(a), sin(a)) * HEX_SIZE)
+
+
+func _make_tile(coord: Vector2i, sectors: Array, rotation: int) -> Node2D:
 	var tile := Node2D.new()
+	tile.name = "Tile"
 	tile.position = _hex_to_pixel(coord)
 	tile.rotation_degrees = rotation * 60.0
+	# y 越小越後面，下方地塊蓋在前面
+	tile.z_index = clampi(int(tile.position.y / 10.0), -200, 200)
 
-	var poly := Polygon2D.new()
-	poly.polygon = _hex_points()
-	poly.color = _terrain_color(terrain)
-	tile.add_child(poly)
+	# 底座厚度：同輪廓往下推移形成的深色側面
+	var pts := _hex_points()
+	var side := PackedVector2Array()
+	for v in pts:
+		side.append(v)
+	for i in range(pts.size() - 1, -1, -1):
+		side.append(pts[i] + Vector2(0.0, BASE_DEPTH))
+	var base := Polygon2D.new()
+	base.name = "Base"
+	base.polygon = side
+	base.color = Color(0.10, 0.11, 0.13, 0.95)
+	tile.add_child(base)
+
+	# 三個 120 度扇形（各涵蓋 2 條邊）
+	var fan := Node2D.new()
+	fan.name = "Sectors"
+	tile.add_child(fan)
+	for k in 3:
+		var poly := Polygon2D.new()
+		var shape := PackedVector2Array([Vector2.ZERO, _hex_vertex(2 * k), _hex_vertex(2 * k + 1), _hex_vertex(2 * k + 2)])
+		poly.polygon = shape
+		poly.color = _terrain_color(int(sectors[k]))
+		fan.add_child(poly)
 
 	var lbl := Label.new()
 	lbl.name = "InfoLabel"
@@ -214,10 +286,14 @@ func _make_tile(coord: Vector2i, terrain: int, rotation: int) -> Node2D:
 	return tile
 
 
-func _set_label(tile: Node2D, terrain: int, lv: int) -> void:
+func _set_label(tile: Node2D, sectors: Array, lv: int) -> void:
 	var lbl := tile.get_node_or_null("InfoLabel") as Label
-	if lbl:
-		lbl.text = "%s Lv.%d" % [TERRAIN_SHORT[terrain], lv]
+	if lbl == null:
+		return
+	var txt := ""
+	for t in sectors:
+		txt += TERRAIN_SHORT[int(t)]
+	lbl.text = "%s ·%d" % [txt, lv]
 
 
 # ---------- 預覽與放置 ----------
@@ -226,11 +302,11 @@ func _show_preview(coord: Vector2i) -> void:
 	if preview_tile and is_instance_valid(preview_tile):
 		preview_tile.queue_free()
 	preview_coord = coord
-	preview_terrain = _next_terrain()
+	preview_sectors = _random_sectors()
 	preview_rotation = 0
-	preview_tile = _make_tile(coord, preview_terrain, 0)
+	preview_tile = _make_tile(coord, preview_sectors, 0)
 	preview_tile.modulate = Color(1, 1, 1, 0.55)
-	_set_label(preview_tile, preview_terrain, 0)
+	_set_label(preview_tile, preview_sectors, 0)
 	_refresh_preview_links()
 
 
@@ -255,28 +331,26 @@ func _on_place_pressed() -> void:
 	var tile := preview_tile
 	tile.modulate = Color(1, 1, 1, 1)
 	preview_tile = null
+	var secs: Array = preview_sectors.duplicate()
 	grid_data[coord] = {
-		"terrain": preview_terrain,
+		"terrain": int(secs[0]),
 		"rotation": preview_rotation,
 		"node": tile,
 		"match_count": 0,
 		"score": 0,
+		"sectors": secs,
 	}
 	place_order.append(coord)
-	# 計分：基礎 10 + 每相鄰同地形 10 + 六連額外 50
-	var same := 0
-	for d in DIRS:
-		var nb: Vector2i = coord + d
-		if grid_data.has(nb) and grid_data[nb]["terrain"] == preview_terrain:
-			same += 1
-	var gained := 10 + same * 10 + (50 if same >= 6 else 0)
+	# 計分：基礎 10 + 每條相符邊 10 + 六邊全中額外 50
+	var matched := _count_edge_matches(coord)
+	var gained := 10 + matched * 10 + (50 if matched >= 6 else 0)
 	grid_data[coord]["score"] = gained
 	score += gained
 	_clear_preview_links()
 	_bounce_in(tile)
 	var pop_text := "+%d" % gained
-	if same >= 6:
-		pop_text = "6連 +%d!" % gained
+	if matched >= 6:
+		pop_text = "6邊 +%d!" % gained
 	_float_score(coord, pop_text)
 	if score > highest_score:
 		highest_score = score
@@ -290,8 +364,6 @@ func _on_place_pressed() -> void:
 	_recalculate_tile_and_neighbors(coord, true)
 	_draw_edge_links()
 	_update_hud()
-
-
 func _on_undo_pressed() -> void:
 	if place_order.is_empty() or free_undo_left <= 0:
 		print("沒有可復原的地塊或次數用盡")
@@ -323,24 +395,18 @@ func _recalculate_tile_and_neighbors(coord: Vector2i, animate: bool) -> void:
 	for c in targets:
 		if not grid_data.has(c):
 			continue
-		var terrain: int = grid_data[c]["terrain"]
-		var count := 0
-		for d in DIRS:
-			var nb: Vector2i = c + d
-			if grid_data.has(nb) and grid_data[nb]["terrain"] == terrain:
-				count += 1
+		var count := _count_edge_matches(c)
 		var old: int = grid_data[c]["match_count"]
 		grid_data[c]["match_count"] = count
 		var node: Node2D = grid_data[c]["node"]
-		_set_label(node, terrain, count)
+		var secs: Array = grid_data[c]["sectors"]
+		_set_label(node, secs, count)
 		if animate and count > old:
 			_pop(node)
 			if count >= 6:
-				print("六連達成！ %s 於 %s" % [TERRAIN_SHORT[terrain], str(c)])
+				print("六邊全連！ 於 %s" % str(c))
 			elif count >= 2:
-				print("升級 Lv.%d：%s 於 %s" % [count, TERRAIN_SHORT[terrain], str(c)])
-
-
+				print("連線提升 Lv.%d 於 %s" % [count, str(c)])
 func _pop(node: Node2D) -> void:
 	if node == null or not is_instance_valid(node):
 		return
@@ -389,12 +455,15 @@ func _refresh_preview_links() -> void:
 	_clear_preview_links()
 	if preview_tile == null:
 		return
-	for d in DIRS:
-		var nb: Vector2i = preview_coord + d
-		if grid_data.has(nb) and int(grid_data[nb]["terrain"]) == preview_terrain:
+	var entry := {"sectors": preview_sectors, "rotation": preview_rotation}
+	for i in 6:
+		var nb: Vector2i = preview_coord + DIRS[i]
+		if not grid_data.has(nb):
+			continue
+		var mine := _sector_terrain_at(entry, _dir_to_edge(i))
+		var theirs := _sector_terrain_at(grid_data[nb], _dir_to_edge((i + 3) % 6))
+		if mine == theirs:
 			_draw_link(preview_links, preview_coord, nb, Color(1, 1, 0.6, 0.95), 12.0)
-
-
 func _clear_preview_links() -> void:
 	if preview_links == null:
 		return
@@ -419,16 +488,18 @@ func _draw_edge_links() -> void:
 	for c in edge_links.get_children():
 		c.queue_free()
 	for coord in grid_data.keys():
-		var terrain: int = grid_data[coord]["terrain"]
-		# 只往兩個方向畫，避免重複
-		for d in [DIRS[0], DIRS[1], DIRS[2]]:
-			var nb: Vector2i = coord + d
-			if grid_data.has(nb) and int(grid_data[nb]["terrain"]) == terrain:
-				var col: Color = _terrain_color(terrain)
-				col.a = 0.45
-				_draw_link(edge_links, coord, nb, col, 18.0)
-
-
+		# 只掃 3 個方向，避免同一對重複畫
+		for i in 3:
+			var nb: Vector2i = coord + DIRS[i]
+			if not grid_data.has(nb):
+				continue
+			var t1 := _sector_terrain_at(grid_data[coord], _dir_to_edge(i))
+			var t2 := _sector_terrain_at(grid_data[nb], _dir_to_edge((i + 3) % 6))
+			if t1 != t2:
+				continue
+			var col: Color = _terrain_color(t1)
+			col.a = 0.45
+			_draw_link(edge_links, coord, nb, col, 18.0)
 # ---------- 觸控輸入：拖曳、縮放、點擊 ----------
 
 func _screen_to_world(pos: Vector2) -> Vector2:
