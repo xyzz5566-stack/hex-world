@@ -48,7 +48,14 @@ var undo_button: Button = null
 
 # Camera2D 拖曳／縮放
 var camera: Camera2D = null
-const ROTATE_DRAG_PX := 40.0 # 每位移 40px 旋轉一格
+const ROTATE_DRAG_PX := 40.0 # 每位移 40px 旋轉一格（基準值）
+# 地形出現率
+const PURE_CHANCE := 0.40 # 1 種地形（如 CCC）
+const TWO_TYPE_CHANCE := 0.40 # 2 種地形（如 CCF）
+# 拖曳旋轉的磁吸門檻（依當前匹配邊數動態調整）
+const ROTATE_PX_LOOSE := 60.0 # 0～2 條邊：好轉
+const ROTATE_PX_MID := 100.0 # 3～4 條邊：有點阻力
+const ROTATE_PX_TIGHT := 140.0 # 5～6 條邊：強磁吸，防手滑
 const DRAG_THRESHOLD := 10.0 # 位移門檻：超過即視為拖曳
 const ZOOM_MIN := 0.5
 const ZOOM_MAX := 2.0
@@ -171,9 +178,31 @@ func _next_terrain() -> int:
 	return rng.randi() % 3
 
 
-# 3 個扇形各自隨機抽地形（可重複、可全同）
+# 依權重抽 3 個扇形地形：40% 純色、40% 兩種、20% 三種（共用本局 rng）
 func _random_sectors() -> Array:
-	return [_next_terrain(), _next_terrain(), _next_terrain()]
+	var roll: float = rng.randf()
+	if roll < PURE_CHANCE:
+		# 純色：3 個扇形同一種地形
+		var only: int = _next_terrain()
+		return [only, only, only]
+	var secs: Array = [_next_terrain(), _next_terrain(), _next_terrain()]
+	if roll < PURE_CHANCE + TWO_TYPE_CHANCE:
+		# 兩種地形：先挑一組兩相異地形，第三格從中隨機，再洗牌
+		var a: int = _next_terrain()
+		var b: int = (a + 1 + rng.randi() % 2) % 3 # 保證與 a 不同
+		secs = [a, b, a if rng.randf() < 0.5 else b]
+	# 其餘 20%：三種各一，順序隨機洗牌
+	_shuffle_sectors(secs)
+	return secs
+
+
+# 就地洗牌（Fisher–Yates，用本局 rng 保持每日模式可重現）
+func _shuffle_sectors(secs: Array) -> void:
+	for i in range(secs.size() - 1, 0, -1):
+		var j: int = rng.randi() % (i + 1)
+		var tmp = secs[i]
+		secs[i] = secs[j]
+		secs[j] = tmp
 
 
 # 方向索引 -> 幾何邊索引（Pointy-top：E,NE,NW,W,SW,SE 對應 5,4,3,2,1,0）
@@ -523,10 +552,40 @@ func _begin_rotate_drag() -> void:
 
 func _rotate_drag_step(dx: float) -> void:
 	rotate_drag_accum += dx
-	while absf(rotate_drag_accum) >= ROTATE_DRAG_PX:
+	var need: float = _rotate_drag_threshold()
+	while absf(rotate_drag_accum) >= need:
 		var step: int = 1 if rotate_drag_accum > 0.0 else -1
-		rotate_drag_accum -= float(step) * ROTATE_DRAG_PX
+		rotate_drag_accum -= float(step) * need
 		_rotate_preview(step)
+		# 轉完後匹配數變了，重算下一格門檻（磁吸阻力）
+		need = _rotate_drag_threshold()
+
+
+# 目前預覽朝向的匹配邊數 → 下一格需要的拖曳距離
+func _rotate_drag_threshold() -> float:
+	var n: int = _preview_match_count()
+	if n >= 5:
+		return ROTATE_PX_TIGHT
+	if n >= 3:
+		return ROTATE_PX_MID
+	return ROTATE_PX_LOOSE
+
+
+# 以目前 preview_sectors / preview_rotation 算出與鄰居同地形的邊數
+func _preview_match_count() -> int:
+	if preview_tile == null:
+		return 0
+	var entry := {"sectors": preview_sectors, "rotation": preview_rotation}
+	var m: int = 0
+	for i in 6:
+		var nb: Vector2i = preview_coord + DIRS[i]
+		if not grid_data.has(nb):
+			continue
+		var mine: int = _sector_terrain_at(entry, _dir_to_edge(i))
+		var theirs: int = _sector_terrain_at(grid_data[nb], _dir_to_edge((i + 3) % 6))
+		if mine == theirs:
+			m += 1
+	return m
 
 
 # 觸點是否落在目前預覽地塊上
