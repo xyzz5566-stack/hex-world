@@ -52,9 +52,10 @@ const ROTATE_DRAG_PX := 40.0 # 每位移 40px 旋轉一格（基準值）
 const PURE_CHANCE := 0.40 # 1 種地形（如 CCC）
 const TWO_TYPE_CHANCE := 0.40 # 2 種地形（如 CCF）
 # 拖曳旋轉的磁吸門檻（依當前匹配邊數動態調整）
-const ROTATE_PX_LOOSE := 55.0 # 0～2 條邊：好轉
-const ROTATE_PX_MID := 80.0 # 3～4 條邊：有點阻力
-const ROTATE_PX_TIGHT := 110.0 # 5～6 條邊：磁吸，防手滑
+const ROTATE_PX_LOOSE := 55.0 # 舊相對模式門檻（方向式旋轉不使用，保留備用）
+const ROTATE_PX_MID := 80.0 # 舊相對模式門檻（方向式旋轉不使用，保留備用）
+const ROTATE_PX_TIGHT := 110.0 # 舊相對模式門檻（方向式旋轉不使用，保留備用）
+const ROTATE_DEAD_DEG := 12.0 # 方向式旋轉死區（度）：避免扇形邊界抖動
 # 每日挑戰模式獨立的出現率（純色 / 雙色 / 三色）
 const DAILY_PURE_CHANCE := 0.20
 const DAILY_TWO_TYPE_CHANCE := 0.45
@@ -710,6 +711,53 @@ func _rotate_drag_threshold() -> float:
 	return ROTATE_PX_LOOSE
 
 
+# 手指位置 → 相對於預覽地塊中心的幾何邊索引（0～5）
+# 幾何邊 e 的方向角 = 60*e + 60（頂點在 60*i+30，邊中點落在兩頂點之間）
+func _pointer_to_geo_edge(world_pos: Vector2) -> int:
+	var v: Vector2 = world_pos - _hex_center(preview_coord)
+	v.y /= ISO_Y # 先還原斜視壓扁，角度才會是正六邊形上的真實方位
+	if v.length() < HEX_SIZE * 0.3:
+		return -1 # 太靠近中心，方位沒有意義
+	var ang: float = rad_to_deg(atan2(v.y, v.x))
+	var k: int = int(round((ang - 60.0) / 60.0))
+	return ((k % 6) + 6) % 6
+
+
+# 角度差（絕對值，0～180）
+func _angle_gap(a: float, b: float) -> float:
+	return absf(fposmod(a - b + 180.0, 360.0) - 180.0)
+
+
+# 方向式旋轉：手指指向哪條邊，就把那條邊轉到扇形 0 的起始邊（rot = geo_edge）
+# 6 條邊 → 6 種朝向一一對應，繞一圈可完整循環所有旋轉狀態
+func _update_directional_rotation(world_pos: Vector2) -> void:
+	if preview_tile == null or not is_instance_valid(preview_tile):
+		return
+	var geo_edge: int = _pointer_to_geo_edge(world_pos)
+	if geo_edge < 0:
+		return
+	if preview_rotation == geo_edge:
+		return
+	# 滯後死區：新方位必須比目前方位「明顯更接近」手指才轉，避免交界抖動
+	var v: Vector2 = world_pos - _hex_center(preview_coord)
+	v.y /= ISO_Y
+	var ang: float = rad_to_deg(atan2(v.y, v.x))
+	var d_new: float = _angle_gap(ang, float(60 * geo_edge + 60))
+	var d_cur: float = _angle_gap(ang, float(60 * preview_rotation + 60))
+	if d_new + ROTATE_DEAD_DEG > d_cur:
+		return
+	preview_rotation = geo_edge
+	rotate_drag_moved = true
+	var fan := preview_tile.get_node_or_null("Visual/Sectors") as Node2D
+	if fan:
+		_redraw_sectors(fan, preview_sectors, preview_rotation)
+	_refresh_preview_links()
+
+
+func _update_dir_rotation_from_screen(pos: Vector2) -> void:
+	_update_directional_rotation(_screen_to_world(pos))
+
+
 # 以目前 preview_sectors / preview_rotation 算出與鄰居同地形的邊數
 func _preview_match_count() -> int:
 	if preview_tile == null:
@@ -1168,8 +1216,8 @@ func _unhandled_input(event: InputEvent) -> void:
 	elif event is InputEventScreenDrag:
 		touches[event.index] = event.position
 		if rotate_drag_active and touches.size() == 1:
-			# 左右滑動累積 40px 轉一格，期間不拖動地圖
-			_rotate_drag_step(event.relative.x)
+			# 方向式：手指指向哪個方位就轉到那裡（絕對角度），期間不拖動地圖
+			_update_dir_rotation_from_screen(event.position)
 		elif touches.size() >= 2:
 			var d := _touch_distance()
 			if pinch_dist > 0.0:
@@ -1194,7 +1242,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			dragging = false
 			rotate_drag_active = false
 	elif event is InputEventMouseMotion and rotate_drag_active:
-		_rotate_drag_step(event.relative.x)
+		_update_dir_rotation_from_screen(event.position)
 	elif event is InputEventMouseMotion and dragging:
 		_move_camera(-event.relative)
 		drag_total += event.relative.length()
