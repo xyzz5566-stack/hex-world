@@ -75,6 +75,13 @@ var drag_total := 0.0
 var restart_button: Button = null # 左上角重開（每日挑戰卡關用）
 var result_panel: Control = null # 每日挑戰結算卡片
 var result_shown := false
+var result_backdrop: Control = null # 點擊卡片外部關閉用
+var last_earned := 0
+var last_extra := 0
+var last_prev_best := 0
+var show_result_button: Button = null # 關掉結算卡片後可再叫出來欣賞成果
+var link_flash_tween: Tween = null
+const LINK_REST_ALPHA := 0.85 # 色帶靜置透明度（放置瞬間的黃光高亮會淡出成這個低調色帶）
 var ui_root: Control = null # UI 根層（結算卡片掛這裡）
 var daily_gem_day := 0 # 每日寶石結算對應的日期種子（同一天只結算一次）
 var daily_gem_earned := 0 # 該日已領的每日寶石（重玩只補差額，不重複發）
@@ -881,6 +888,7 @@ func _on_place_pressed() -> void:
 			_settle_daily()
 	_recalculate_tile_and_neighbors(coord, true)
 	_draw_edge_links()
+	_flash_placed_links(coord) # 放完立刻把這次成立的高亮淡出，不留殘光
 	# 同步右下「下一塊」與左下「保留格」預覽
 	_refresh_next_preview()
 	_refresh_hold_preview()
@@ -1136,6 +1144,7 @@ func _clear_preview_links() -> void:
 		return
 	for c in preview_links.get_children():
 		c.queue_free()
+	preview_links.modulate.a = 1.0
 
 
 # ---------- 合法空位提示 ----------
@@ -1197,15 +1206,17 @@ func _draw_link(parent: Node2D, a: Vector2i, b: Vector2i, color: Color, width: f
 	var pa: Vector2 = _hex_vertex((-1 - di + 12) % 6)
 	var pb: Vector2 = _hex_vertex((-di + 12) % 6)
 	var center: Vector2 = _hex_center(a)
-	# 嚴格限制在頂面這條邊的兩個頂點之間，兩端各內縮 10%，
-	# 不外延、不跨越鄰格，避免出現延伸到側面／底座的怪條
+	# 直接連到兩個頂點（不外延、不跨越鄰格）。
+	# 刻意不做 10% 內縮：相鄰兩條高亮邊在共用頂點會各退一段，
+	# 交會處就會出現「缺角」。改靠圓頭端點把轉角補平。
 	var line := Line2D.new()
-	line.add_point(center + pa.lerp(pb, 0.10))
-	line.add_point(center + pa.lerp(pb, 0.90))
+	line.add_point(center + pa)
+	line.add_point(center + pb)
 	line.width = width
 	line.default_color = color
 	line.begin_cap_mode = Line2D.LINE_CAP_ROUND
 	line.end_cap_mode = Line2D.LINE_CAP_ROUND
+	line.joint_mode = Line2D.LINE_JOINT_ROUND
 	line.antialiased = true
 	# 與地塊共用同一套 y 排序，色帶貼在接縫、不干擾前後遮擋
 	var za: int = clampi(int(_hex_center(a).y / 10.0), -200, 200)
@@ -1230,15 +1241,51 @@ func _draw_edge_links() -> void:
 			var t2: int = _sector_terrain_at(grid_data[nb], _dir_to_edge((i + 3) % 6))
 			if t1 != t2:
 				continue
-			# 色帶做得更顯眼：亮色主體 + 深色底描邊，並依相鄰匹配數加粗
-			var t1_matches: int = int(grid_data[coord].get("match_count", 0))
-			var width: float = 9.0 + float(mini(t1_matches, 6)) * 1.2
-			var col: Color = _terrain_color(t1).lightened(0.42)
-			col.a = 0.95
-			var under: Color = _terrain_color(t1).darkened(0.62)
-			under.a = 0.85
-			_draw_link(edge_links, coord, nb, under, width + 4.5)
-			_draw_link(edge_links, coord, nb, col, width)
+			_draw_edge_band(coord, nb, t1, LINK_REST_ALPHA)
+
+
+# 單一連通色帶：深色底 + 亮色主體，寬度隨相鄰匹配數增加
+func _draw_edge_band(coord: Vector2i, nb: Vector2i, terrain: int, alpha: float) -> void:
+	var t1_matches: int = int(grid_data[coord].get("match_count", 0))
+	var width: float = 9.0 + float(mini(t1_matches, 6)) * 1.2
+	var col: Color = _terrain_color(terrain).lightened(0.42)
+	col.a = alpha
+	var under: Color = _terrain_color(terrain).darkened(0.62)
+	under.a = alpha * 0.9
+	_draw_link(edge_links, coord, nb, under, width + 4.5)
+	_draw_link(edge_links, coord, nb, col, width)
+
+
+# 放置後的「這一轉成立了」高亮：畫進 preview_links，短暫亮起後淡出，
+# 靜置時只留 LINK_REST_ALPHA 的低調色帶，不會永久滿畫面發光。
+func _flash_placed_links(coord: Vector2i) -> void:
+	if preview_links == null:
+		return
+	if link_flash_tween != null and link_flash_tween.is_valid():
+		link_flash_tween.kill()
+	preview_links.modulate.a = 1.0
+	_clear_preview_links()
+	var entry: Dictionary = grid_data[coord]
+	for i in 6:
+		var nb: Vector2i = coord + DIRS[i]
+		if not grid_data.has(nb):
+			continue
+		var mine: int = _sector_terrain_at(entry, _dir_to_edge(i))
+		var theirs: int = _sector_terrain_at(grid_data[nb], _dir_to_edge((i + 3) % 6))
+		if mine != theirs:
+			continue
+		var width: float = 12.0
+		_draw_link(preview_links, coord, nb, Color(1.0, 0.97, 0.60, 1.0), width + 5.0)
+		_draw_link(preview_links, coord, nb, Color(1.0, 1.0, 0.80, 1.0), width)
+	link_flash_tween = create_tween()
+	link_flash_tween.tween_property(preview_links, "modulate:a", 0.0, 0.55)
+	link_flash_tween.tween_callback(_clear_preview_links_and_reset)
+
+
+func _clear_preview_links_and_reset() -> void:
+	_clear_preview_links()
+	if preview_links != null:
+		preview_links.modulate.a = 1.0
 
 
 # ---------- 寶石與每日結算 ----------
@@ -1293,8 +1340,13 @@ func _daily_grade(total: int) -> Array:
 func _show_result_panel(earned: int, extra: int, prev_best: int) -> void:
 	if ui_root == null:
 		return
+	last_earned = earned
+	last_extra = extra
+	last_prev_best = prev_best
 	if result_panel != null and is_instance_valid(result_panel):
 		result_panel.queue_free()
+	if result_backdrop != null and is_instance_valid(result_backdrop):
+		result_backdrop.queue_free()
 	var grade: Array = _daily_grade(score)
 	var panel := PanelContainer.new()
 	panel.name = "ResultPanel"
@@ -1374,19 +1426,44 @@ func _show_result_panel(earned: int, extra: int, prev_best: int) -> void:
 	swap.pressed.connect(_on_result_to_infinite)
 	row.add_child(swap)
 
+	# 點卡片外面就關掉，回到盤面欣賞自己的成果
+	var backdrop := Control.new()
+	backdrop.name = "ResultBackdrop"
+	backdrop.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	backdrop.mouse_filter = Control.MOUSE_FILTER_STOP
+	backdrop.gui_input.connect(_on_backdrop_input)
+	ui_root.add_child(backdrop)
+	result_backdrop = backdrop
 	ui_root.add_child(panel)
 	result_panel = panel
+	if show_result_button:
+		show_result_button.visible = false
+
+
+func _on_backdrop_input(event: InputEvent) -> void:
+	if event is InputEventMouseButton and event.pressed:
+		_close_result_panel()
+	elif event is InputEventScreenTouch and event.pressed:
+		_close_result_panel()
 
 
 func _close_result_panel() -> void:
 	if result_panel != null and is_instance_valid(result_panel):
 		result_panel.queue_free()
 	result_panel = null
+	if result_backdrop != null and is_instance_valid(result_backdrop):
+		result_backdrop.queue_free()
+	result_backdrop = null
 	result_shown = false
+	# 關掉卡片後，留下一顆「看成績」；每天已結算過也還能再打開欣賞
+	if show_result_button != null:
+		show_result_button.visible = score > 0 or best_daily > 0
 
 
 func _on_result_again() -> void:
 	_close_result_panel()
+	if show_result_button:
+		show_result_button.visible = false
 	_discard_current_board()
 	_start_round()
 	_draw_edge_links()
@@ -1394,6 +1471,8 @@ func _on_result_again() -> void:
 
 func _on_result_to_infinite() -> void:
 	_close_result_panel()
+	if show_result_button:
+		show_result_button.visible = false
 	# 每日已結算完，直接丟棄該盤面；下次切回每日會用同日 seed 重開
 	_discard_current_board()
 	is_daily_mode = false
@@ -1406,11 +1485,17 @@ func _on_result_to_infinite() -> void:
 # 左上角重開：不用等結算，隨時可以放棄本局重來（同 seed）
 func _on_restart_pressed() -> void:
 	_close_result_panel()
+	if show_result_button:
+		show_result_button.visible = false
 	_discard_current_board()
 	round_over = false
 	_start_round()
 	_draw_edge_links()
 	print("已重新開始本局")
+
+
+func _on_show_result_pressed() -> void:
+	_show_result_panel(last_earned, last_extra, last_prev_best)
 
 
 # 丟棄當前盤面（含節點）與該模式快照，讓 _start_round 從乾淨狀態重建
@@ -1808,6 +1893,20 @@ func _build_ui() -> void:
 	mute_button.add_theme_font_size_override("font_size", 18)
 	mute_button.pressed.connect(_on_mute_pressed)
 	root.add_child(mute_button)
+
+	# 看成績：結算卡片關掉後還能再打開（不想重玩也能欣賞盤面）
+	show_result_button = Button.new()
+	show_result_button.text = "看成績"
+	show_result_button.anchor_left = 1.0
+	show_result_button.anchor_right = 1.0
+	show_result_button.offset_left = -140.0
+	show_result_button.offset_right = -20.0
+	show_result_button.offset_top = 188.0
+	show_result_button.offset_bottom = 232.0
+	show_result_button.add_theme_font_size_override("font_size", 18)
+	show_result_button.visible = false
+	show_result_button.pressed.connect(_on_show_result_pressed)
+	root.add_child(show_result_button)
 
 	# 上排：返回（復原）｜替換（與保留格交換）
 	undo_button = _make_button("返回 (%d)" % free_undo_left)
