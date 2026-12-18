@@ -24,8 +24,29 @@ var preview_terrain := 0
 var free_undo_left := 5
 var undo_button: Button = null
 
+# Camera2D 拖曳／縮放
+var camera: Camera2D = null
+const DRAG_THRESHOLD := 10.0 # 位移門檻：超過即視為拖曳
+const ZOOM_MIN := 0.5
+const ZOOM_MAX := 2.0
+var dragging := false
+var drag_moved := false
+var drag_total := 0.0
+var touches := {} # 手指 index -> 螢幕座標
+var pinch_dist := -1.0
+
+# 分數與每日模式
+var hud_label: Label = null
+var score := 0
+var tiles_left := -1 # -1 表示無限
+var is_daily_mode := false
+var daily_seed := 0
+var rng := RandomNumberGenerator.new()
+
 
 func _ready() -> void:
+	camera = get_node_or_null("Camera2D") as Camera2D
+	_init_daily_seed()
 	# 三塊測試地塊
 	_make_tile(Vector2i(0, 0), Terrain.CITY, 0)
 	_make_tile(Vector2i(1, 0), Terrain.FOREST, 0)
@@ -33,6 +54,22 @@ func _ready() -> void:
 	for c in [Vector2i(0, 0), Vector2i(1, 0), Vector2i(0, 1)]:
 		_recalculate_tile_and_neighbors(c, false)
 	_build_ui()
+	_update_hud()
+
+
+# 每日挑戰固定種子：YYYYMMDD 轉整數
+func _init_daily_seed() -> void:
+	daily_seed = int(Time.get_date_string_from_system().replace("-", ""))
+	if is_daily_mode:
+		rng.seed = daily_seed
+	else:
+		rng.randomize()
+	if is_daily_mode:
+		tiles_left = 60
+
+
+func _next_terrain() -> int:
+	return rng.randi() % 3
 
 
 # ---------- 座標換算 ----------
@@ -111,7 +148,7 @@ func _show_preview(coord: Vector2i) -> void:
 	if preview_tile and is_instance_valid(preview_tile):
 		preview_tile.queue_free()
 	preview_coord = coord
-	preview_terrain = randi() % 3
+	preview_terrain = _next_terrain()
 	preview_rotation = 0
 	preview_tile = _make_tile(coord, preview_terrain, 0)
 	preview_tile.modulate = Color(1, 1, 1, 0.55)
@@ -131,6 +168,9 @@ func _on_place_pressed() -> void:
 	if preview_tile == null:
 		print("沒有預覽地塊")
 		return
+	if is_daily_mode and tiles_left <= 0:
+		print("每日地塊已用盡")
+		return
 	var coord := preview_coord
 	var tile := preview_tile
 	tile.modulate = Color(1, 1, 1, 1)
@@ -140,9 +180,22 @@ func _on_place_pressed() -> void:
 		"rotation": preview_rotation,
 		"node": tile,
 		"match_count": 0,
+		"score": 0,
 	}
 	place_order.append(coord)
+	# 計分：基礎 10 + 每相鄰同地形 10 + 六連額外 50
+	var same := 0
+	for d in DIRS:
+		var nb: Vector2i = coord + d
+		if grid_data.has(nb) and grid_data[nb]["terrain"] == preview_terrain:
+			same += 1
+	var gained := 10 + same * 10 + (50 if same >= 6 else 0)
+	grid_data[coord]["score"] = gained
+	score += gained
+	if is_daily_mode:
+		tiles_left -= 1
 	_recalculate_tile_and_neighbors(coord, true)
+	_update_hud()
 
 
 func _on_undo_pressed() -> void:
@@ -150,13 +203,19 @@ func _on_undo_pressed() -> void:
 		print("沒有可復原的地塊或次數用盡")
 		return
 	var coord: Vector2i = place_order.pop_back()
-	var tile: Node2D = grid_data[coord]["node"]
+	var entry: Dictionary = grid_data[coord]
+	var tile: Node2D = entry["node"]
 	grid_data.erase(coord)
 	if is_instance_valid(tile):
 		tile.queue_free()
+	# 同步回退分數與剩餘地塊
+	score -= int(entry.get("score", 0))
+	if is_daily_mode:
+		tiles_left += 1
 	free_undo_left -= 1
 	undo_button.text = "復原 (%d)" % free_undo_left
 	_recalculate_tile_and_neighbors(coord, false)
+	_update_hud()
 
 
 # ---------- 連線數重算 ----------
@@ -194,17 +253,91 @@ func _pop(node: Node2D) -> void:
 	tw.tween_property(node, "scale", Vector2.ONE, 0.12)
 
 
-# ---------- 觸控輸入 ----------
+# ---------- 觸控輸入：拖曳、縮放、點擊 ----------
+
+func _screen_to_world(pos: Vector2) -> Vector2:
+	if camera == null:
+		return pos
+	var center := get_viewport_rect().size * 0.5
+	return camera.position + (pos - center) / camera.zoom
+
 
 func _unhandled_input(event: InputEvent) -> void:
-	if event is InputEventScreenTouch and event.pressed:
-		_handle_tap(event.position)
-	elif event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT and event.pressed:
-		_handle_tap(event.position)
+	if event is InputEventScreenTouch:
+		if event.pressed:
+			touches[event.index] = event.position
+			drag_total = 0.0
+			drag_moved = false
+			if touches.size() == 1:
+				dragging = true
+			elif touches.size() == 2:
+				dragging = false
+				pinch_dist = _touch_distance()
+		else:
+			if touches.has(event.index) and touches.size() == 1:
+				if not drag_moved:
+					_handle_tap(event.position) # 未超過門檻才視為點擊
+			touches.erase(event.index)
+			if touches.size() < 2:
+				pinch_dist = -1.0
+			if touches.is_empty():
+				dragging = false
+	elif event is InputEventScreenDrag:
+		touches[event.index] = event.position
+		if touches.size() >= 2:
+			var d := _touch_distance()
+			if pinch_dist > 0.0:
+				_apply_zoom(pinch_dist / d)
+			pinch_dist = d
+		elif dragging:
+			_move_camera(-event.relative)
+			drag_total += event.relative.length()
+			if drag_total > DRAG_THRESHOLD:
+				drag_moved = true
+	elif event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
+		if event.pressed:
+			drag_total = 0.0
+			drag_moved = false
+			dragging = true
+		else:
+			if not drag_moved:
+				_handle_tap(event.position)
+			dragging = false
+	elif event is InputEventMouseMotion and dragging:
+		_move_camera(-event.relative)
+		drag_total += event.relative.length()
+		if drag_total > DRAG_THRESHOLD:
+			drag_moved = true
+	elif event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_WHEEL_UP and event.pressed:
+		_apply_zoom(1.1)
+	elif event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_WHEEL_DOWN and event.pressed:
+		_apply_zoom(1.0 / 1.1)
+
+
+func _touch_distance() -> float:
+	var pts: Array = touches.values()
+	if pts.size() < 2:
+		return 0.0
+	var a: Vector2 = pts[0]
+	var b: Vector2 = pts[1]
+	return maxf(a.distance_to(b), 1.0)
+
+
+func _move_camera(delta: Vector2) -> void:
+	if camera == null:
+		return
+	camera.position += delta / camera.zoom
+
+
+func _apply_zoom(factor: float) -> void:
+	if camera == null:
+		return
+	var z := clampf(camera.zoom.x * factor, ZOOM_MIN, ZOOM_MAX)
+	camera.zoom = Vector2(z, z)
 
 
 func _handle_tap(pos: Vector2) -> void:
-	var coord := _pixel_to_hex(pos)
+	var coord := _pixel_to_hex(_screen_to_world(pos))
 	if grid_data.has(coord):
 		return # 已有地塊，忽略
 	_show_preview(coord)
@@ -232,6 +365,18 @@ func _build_ui() -> void:
 	box.offset_bottom = -32.0 # 預留底部安全邊界
 	root.add_child(box)
 
+	# 頂部 HUD
+	hud_label = Label.new()
+	hud_label.anchor_left = 0.0
+	hud_label.anchor_right = 1.0
+	hud_label.anchor_top = 0.0
+	hud_label.offset_top = 36.0
+	hud_label.offset_bottom = 84.0
+	hud_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	hud_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	hud_label.add_theme_font_size_override("font_size", 24)
+	root.add_child(hud_label)
+
 	var rotate_btn := _make_button("旋轉")
 	rotate_btn.pressed.connect(_on_rotate_pressed)
 	var place_btn := _make_button("確認放置")
@@ -241,6 +386,14 @@ func _build_ui() -> void:
 
 	for b in [rotate_btn, place_btn, undo_button]:
 		box.add_child(b)
+
+
+func _update_hud() -> void:
+	if hud_label == null:
+		return
+	var mode := "每日" if is_daily_mode else "無限"
+	var left := str(tiles_left) if is_daily_mode else "∞"
+	hud_label.text = "%s ｜ 剩餘 %s ｜ 分數 %d" % [mode, left, score]
 
 
 func _make_button(text: String) -> Button:
