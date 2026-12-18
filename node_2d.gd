@@ -41,7 +41,6 @@ var pending_preview: Array = [] # 待放預覽的扇形（換格時沿用以保�
 var hold_sectors: Array = [] # 保留格（左下角）
 var hold_preview: Node2D = null # 左下角保留格迷你六邊形
 var hold_button: Button = null
-var can_hold: bool = true # 每放置一塊才重置，避免同回合無限交換
 
 var free_undo_left := 5
 var undo_button: Button = null
@@ -53,9 +52,12 @@ const ROTATE_DRAG_PX := 40.0 # 每位移 40px 旋轉一格（基準值）
 const PURE_CHANCE := 0.40 # 1 種地形（如 CCC）
 const TWO_TYPE_CHANCE := 0.40 # 2 種地形（如 CCF）
 # 拖曳旋轉的磁吸門檻（依當前匹配邊數動態調整）
-const ROTATE_PX_LOOSE := 60.0 # 0～2 條邊：好轉
-const ROTATE_PX_MID := 100.0 # 3～4 條邊：有點阻力
-const ROTATE_PX_TIGHT := 140.0 # 5～6 條邊：強磁吸，防手滑
+const ROTATE_PX_LOOSE := 120.0 # 0～2 條邊：好轉
+const ROTATE_PX_MID := 200.0 # 3～4 條邊：有點阻力
+const ROTATE_PX_TIGHT := 280.0 # 5～6 條邊：強磁吸，防手滑
+# 每日挑戰模式獨立的出現率（純色 / 雙色 / 三色）
+const DAILY_PURE_CHANCE := 0.20
+const DAILY_TWO_TYPE_CHANCE := 0.45
 const DRAG_THRESHOLD := 10.0 # 位移門檻：超過即視為拖曳
 const ZOOM_MIN := 0.5
 const ZOOM_MAX := 2.0
@@ -85,6 +87,7 @@ var mode_button: Button = null
 
 # 連線提示與邊緣融合圖層
 var hint_layer: Node2D = null # 合法空位的淡色六邊提示
+var mode_states := {} # { is_daily_mode(bool): 盤面快照 }，切換模式時各自保留進度
 var preview_links: Node2D = null # 預覽時的即時連線提示
 var edge_links: Node2D = null # 已放置地塊的同地形連通色帶
 
@@ -139,7 +142,6 @@ func _start_round() -> void:
 	# 新局清空保留格並解鎖
 	pending_preview = []
 	hold_sectors = []
-	can_hold = true
 	_refresh_hold_preview()
 	_update_hold_button()
 
@@ -180,13 +182,16 @@ func _next_terrain() -> int:
 
 # 依權重抽 3 個扇形地形：40% 純色、40% 兩種、20% 三種（共用本局 rng）
 func _random_sectors() -> Array:
+	# 每日挑戰較難：純色少、雙色多；無限模式維持 40/40/20
+	var pure_chance: float = DAILY_PURE_CHANCE if is_daily_mode else PURE_CHANCE
+	var two_chance: float = DAILY_TWO_TYPE_CHANCE if is_daily_mode else TWO_TYPE_CHANCE
 	var roll: float = rng.randf()
-	if roll < PURE_CHANCE:
+	if roll < pure_chance:
 		# 純色：3 個扇形同一種地形
 		var only: int = _next_terrain()
 		return [only, only, only]
 	var secs: Array = [_next_terrain(), _next_terrain(), _next_terrain()]
-	if roll < PURE_CHANCE + TWO_TYPE_CHANCE:
+	if roll < pure_chance + two_chance:
 		# 兩種地形：先挑一組兩相異地形，第三格從中隨機，再洗牌
 		var a: int = _next_terrain()
 		var b: int = (a + 1 + rng.randi() % 2) % 3 # 保證與 a 不同
@@ -610,8 +615,7 @@ func _on_place_pressed() -> void:
 	# 本塊放置後補抽新的「下一塊」
 	next_sectors = _random_sectors()
 	pending_preview = next_sectors.duplicate()
-	# 放置後解除保留鎖，下一回合可再保留一次
-	can_hold = true
+	# 放置後刷新替換按鈕狀態
 	_update_hold_button()
 	grid_data[coord] = {
 		"terrain": int(secs[0]),
@@ -665,18 +669,16 @@ func _on_hold_pressed() -> void:
 	if preview_tile == null or not is_instance_valid(preview_tile):
 		print("先點空白格產生預覽")
 		return
-	if not can_hold:
-		print("本回合已保留過，放置後才能再用")
-		return
+	# 可無限次替換（不再有每回合一次的限制）
 	if hold_sectors.is_empty():
-		# 空保留格：存入當前預覽，並從「下一塊」拉新的預覽
-		hold_sectors = preview_sectors.duplicate()
-		preview_sectors = next_sectors.duplicate()
+		# 空保留格：把當前預覽「移入」保留格，再從下一塊拉新的預覽
+		hold_sectors = preview_sectors
+		preview_sectors = next_sectors
 		next_sectors = _random_sectors()
 	else:
-		# 已有保留格：兩者交換
+		# 已有保留格：真正交換兩個陣列（搬移，不複製）
 		var tmp: Array = hold_sectors
-		hold_sectors = preview_sectors.duplicate()
+		hold_sectors = preview_sectors
 		preview_sectors = tmp
 	# 重繪預覽扇形（不重抽座標、不動節點）
 	var fan := preview_tile.get_node_or_null("Visual/Sectors") as Node2D
@@ -684,7 +686,6 @@ func _on_hold_pressed() -> void:
 		_redraw_sectors(fan, preview_sectors, preview_rotation)
 	_set_label(preview_tile, preview_sectors, 0)
 	pending_preview = preview_sectors.duplicate()
-	can_hold = false
 	_update_hold_button()
 	_refresh_next_preview()
 	_refresh_hold_preview()
@@ -693,8 +694,8 @@ func _on_hold_pressed() -> void:
 func _update_hold_button() -> void:
 	if hold_button == null or not is_instance_valid(hold_button):
 		return
-	hold_button.disabled = not can_hold
-	hold_button.text = "替換" if can_hold else "已替換"
+	hold_button.disabled = hold_sectors.is_empty() and preview_tile == null
+	hold_button.text = "替換"
 
 
 # 左下角「保留格」迷你斜視六邊形（純色簡潔）
@@ -1222,9 +1223,95 @@ func _update_hud() -> void:
 
 
 func _on_mode_pressed() -> void:
-	is_daily_mode = not is_daily_mode
-	print("切換為 %s 模式，重新開局" % ("每日" if is_daily_mode else "無限"))
-	_start_round()
+	# 先把目前模式的盤面完整存下，再切到目標模式
+	_save_mode_state(is_daily_mode)
+	var target: bool = not is_daily_mode
+	is_daily_mode = target
+	print("切換為 %s 模式" % ("每日" if target else "無限"))
+	if mode_states.has(target):
+		_load_mode_state(target) # 舊進度完整還原，不重置
+	else:
+		# 目標模式尚未開局：清空現有引用後初始化新盤
+		grid_data = {}
+		place_order = []
+		_start_round()
+
+
+# 把當前模式的盤面存成快照（地塊節點留在場景中，先隱藏）
+func _save_mode_state(mode: bool) -> void:
+	for c in grid_data.keys():
+		var n: Node2D = grid_data[c]["node"]
+		if is_instance_valid(n):
+			n.visible = false
+	if preview_tile and is_instance_valid(preview_tile):
+		preview_tile.queue_free()
+	preview_tile = null
+	_clear_preview_links()
+	mode_states[mode] = {
+		"grid_data": grid_data, # 淺拷貝字典即可，地塊節點仍在樹上
+		"place_order": place_order.duplicate(),
+		"score": score,
+		"highest_score": highest_score,
+		"gems": gems,
+		"tiles_left": tiles_left,
+		"round_over": round_over,
+		"free_undo_left": free_undo_left,
+		"preview_sectors": preview_sectors.duplicate(),
+		"preview_coord": preview_coord,
+		"preview_rotation": preview_rotation,
+		"pending_preview": pending_preview.duplicate(),
+		"hold_sectors": hold_sectors.duplicate(),
+		"next_sectors": next_sectors.duplicate(),
+		"style_idx": style_idx.duplicate(),
+		"style_tints": style_tints.duplicate(),
+		"rng_seed": rng.seed,
+		"rng_state": rng.state,
+		"daily_seed": daily_seed,
+	}
+
+
+# 還原指定模式的盤面與分數
+func _load_mode_state(mode: bool) -> void:
+	var st: Dictionary = mode_states.get(mode, {})
+	if st.is_empty():
+		return
+	grid_data = st["grid_data"]
+	for c in grid_data.keys():
+		var n: Node2D = grid_data[c]["node"]
+		if is_instance_valid(n):
+			n.visible = true
+	place_order = st["place_order"]
+	score = int(st["score"])
+	highest_score = int(st["highest_score"])
+	gems = int(st["gems"])
+	tiles_left = int(st["tiles_left"])
+	round_over = bool(st["round_over"])
+	free_undo_left = int(st["free_undo_left"])
+	preview_sectors = st["preview_sectors"]
+	preview_coord = st["preview_coord"]
+	preview_rotation = int(st["preview_rotation"])
+	pending_preview = st["pending_preview"]
+	hold_sectors = st["hold_sectors"]
+	next_sectors = st["next_sectors"]
+	style_idx = st["style_idx"]
+	style_tints = st["style_tints"]
+	daily_seed = int(st["daily_seed"])
+	rng.seed = int(st["rng_seed"])
+	rng.state = int(st["rng_state"])
+	if undo_button:
+		undo_button.text = "返回 (%d)" % free_undo_left
+	# 重建預覽地塊（若有存過座標）
+	if not preview_sectors.is_empty():
+		preview_tile = _make_tile(preview_coord, preview_sectors, preview_rotation)
+		preview_tile.modulate = Color(1, 1, 1, 0.55)
+		_set_label(preview_tile, preview_sectors, 0)
+		_refresh_preview_links()
+	_update_hold_button()
+	_refresh_next_preview()
+	_refresh_hold_preview()
+	_refresh_legal_hints()
+	_draw_edge_links()
+	_update_hud()
 
 
 func _make_button(text: String) -> Button:
