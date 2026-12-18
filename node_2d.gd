@@ -64,9 +64,19 @@ var highest_score := 0 # 復原不回退，避免重複刷寶石
 var round_over := false
 var mode_button: Button = null
 
+# 連線提示與邊緣融合圖層
+var preview_links: Node2D = null # 預覽時的即時連線提示
+var edge_links: Node2D = null # 已放置地塊的同地形連通色帶
+
 
 func _ready() -> void:
 	camera = get_node_or_null("Camera2D") as Camera2D
+	preview_links = Node2D.new()
+	preview_links.name = "PreviewLinks"
+	add_child(preview_links)
+	edge_links = Node2D.new()
+	edge_links.name = "EdgeLinks"
+	add_child(edge_links)
 	_build_ui()
 	_start_round()
 
@@ -82,6 +92,7 @@ func _start_round() -> void:
 	if preview_tile and is_instance_valid(preview_tile):
 		preview_tile.queue_free()
 	preview_tile = null
+	_clear_preview_links()
 	round_over = false
 	score = 0
 	highest_score = 0
@@ -107,6 +118,7 @@ func _start_round() -> void:
 	_place_initial(Vector2i(0, 1), Terrain.LAKE)
 	for c in [Vector2i(0, 0), Vector2i(1, 0), Vector2i(0, 1)]:
 		_recalculate_tile_and_neighbors(c, false)
+	_draw_edge_links()
 	_update_hud()
 
 
@@ -212,6 +224,7 @@ func _show_preview(coord: Vector2i) -> void:
 	preview_tile = _make_tile(coord, preview_terrain, 0)
 	preview_tile.modulate = Color(1, 1, 1, 0.55)
 	_set_label(preview_tile, preview_terrain, 0)
+	_refresh_preview_links()
 
 
 func _on_rotate_pressed() -> void:
@@ -221,6 +234,7 @@ func _on_rotate_pressed() -> void:
 	preview_rotation = (preview_rotation + 1) % 6
 	preview_tile.rotation_degrees = preview_rotation * 60.0
 	preview_tile.get_node("InfoLabel").rotation_degrees = -preview_rotation * 60.0
+	_refresh_preview_links()
 
 
 func _on_place_pressed() -> void:
@@ -251,6 +265,12 @@ func _on_place_pressed() -> void:
 	var gained := 10 + same * 10 + (50 if same >= 6 else 0)
 	grid_data[coord]["score"] = gained
 	score += gained
+	_clear_preview_links()
+	_bounce_in(tile)
+	var pop_text := "+%d" % gained
+	if same >= 6:
+		pop_text = "6連 +%d!" % gained
+	_float_score(coord, pop_text)
 	if score > highest_score:
 		highest_score = score
 	# 每 100 分 1 顆寶石（以歷史最高分計算，復原不會重複刷）
@@ -261,6 +281,7 @@ func _on_place_pressed() -> void:
 			round_over = true
 			print("本局結束：每日 60 格已用盡，總分 %d" % score)
 	_recalculate_tile_and_neighbors(coord, true)
+	_draw_edge_links()
 	_update_hud()
 
 
@@ -282,6 +303,7 @@ func _on_undo_pressed() -> void:
 	free_undo_left -= 1
 	undo_button.text = "復原 (%d)" % free_undo_left
 	_recalculate_tile_and_neighbors(coord, false)
+	_draw_edge_links()
 	_update_hud()
 
 
@@ -318,6 +340,86 @@ func _pop(node: Node2D) -> void:
 	var tw := create_tween()
 	tw.tween_property(node, "scale", Vector2(1.2, 1.2), 0.09)
 	tw.tween_property(node, "scale", Vector2.ONE, 0.12)
+
+
+# 確認放置的彈跳：0.7 -> 1.1 -> 1.0，總時長約 0.2 秒
+func _bounce_in(node: Node2D) -> void:
+	node.scale = Vector2(0.7, 0.7)
+	var tw := create_tween()
+	tw.tween_property(node, "scale", Vector2(1.1, 1.1), 0.1).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+	tw.tween_property(node, "scale", Vector2.ONE, 0.1)
+
+
+# 得分跳字：往上飄並淡出後移除
+func _float_score(coord: Vector2i, text: String) -> void:
+	var lbl := Label.new()
+	lbl.text = text
+	lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	lbl.size = Vector2(160, 40)
+	lbl.position = _hex_to_pixel(coord) + Vector2(-80, -HEX_SIZE * 0.8)
+	lbl.add_theme_font_size_override("font_size", 30)
+	lbl.add_theme_color_override("font_color", Color(1, 0.95, 0.55))
+	lbl.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.85))
+	lbl.add_theme_constant_override("outline_size", 5)
+	add_child(lbl)
+	var tw := create_tween()
+	tw.set_parallel(true)
+	tw.tween_property(lbl, "position:y", lbl.position.y - 70.0, 0.7)
+	tw.tween_property(lbl, "modulate:a", 0.0, 0.7)
+	tw.chain().tween_callback(lbl.queue_free)
+
+
+# ---------- 連線提示（預覽） ----------
+
+func _hex_center(coord: Vector2i) -> Vector2:
+	return _hex_to_pixel(coord)
+
+
+# 預覽地塊與同地形鄰居之間的亮色連線
+func _refresh_preview_links() -> void:
+	if preview_links == null:
+		return
+	_clear_preview_links()
+	if preview_tile == null:
+		return
+	for d in DIRS:
+		var nb: Vector2i = preview_coord + d
+		if grid_data.has(nb) and int(grid_data[nb]["terrain"]) == preview_terrain:
+			_draw_link(preview_links, preview_coord, nb, Color(1, 1, 0.6, 0.95), 12.0)
+
+
+func _clear_preview_links() -> void:
+	if preview_links == null:
+		return
+	for c in preview_links.get_children():
+		c.queue_free()
+
+
+func _draw_link(parent: Node2D, a: Vector2i, b: Vector2i, color: Color, width: float) -> void:
+	var line := Line2D.new()
+	line.add_point(_hex_center(a))
+	line.add_point(_hex_center(b))
+	line.width = width
+	line.default_color = color
+	line.z_index = -1
+	parent.add_child(line)
+
+
+# 已放置的同地形相鄰地塊之間畫連通色帶（Approach A 預留接口）
+func _draw_edge_links() -> void:
+	if edge_links == null:
+		return
+	for c in edge_links.get_children():
+		c.queue_free()
+	for coord in grid_data.keys():
+		var terrain: int = grid_data[coord]["terrain"]
+		# 只往兩個方向畫，避免重複
+		for d in [DIRS[0], DIRS[1], DIRS[2]]:
+			var nb: Vector2i = coord + d
+			if grid_data.has(nb) and int(grid_data[nb]["terrain"]) == terrain:
+				var col := TERRAIN_COLORS[terrain] * style_tints[terrain]
+				col.a = 0.45
+				_draw_link(edge_links, coord, nb, col, 18.0)
 
 
 # ---------- 觸控輸入：拖曳、縮放、點擊 ----------
