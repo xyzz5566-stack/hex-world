@@ -215,7 +215,14 @@ func _random_sectors() -> Array:
 func _draw_sectors() -> Array:
 	if bag.is_empty():
 		bag = _build_bag()
+	if bag.is_empty():
+		# 極端防呆：袋子仍空就直接回一組，避免 pop_front 崩潰
+		var fallback: Array = _make_pure()
+		last_sectors = fallback.duplicate()
+		return fallback
 	var pick: Array = bag.pop_front()
+	if pick.size() < 3:
+		pick = _make_pure()
 	if not is_daily_mode:
 		# 無限模式防連抽：同樣的純色、或連續兩個三色都不行
 		if _violates_streak(pick, last_sectors):
@@ -228,8 +235,8 @@ func _draw_sectors() -> Array:
 					swapped = true
 					break
 			if not swapped:
-				# 袋內都不合：重抽（最多幾次，避免無限迴圈）
-				for _i in 8:
+				# 袋內都不合：重抽（硬上限 20 次，超過直接放行）
+				for _i in 20:
 					var cand: Array = _random_sectors()
 					if not _violates_streak(cand, last_sectors):
 						pick = cand
@@ -269,8 +276,12 @@ func _build_bag() -> Array:
 		items.append(_make_three())
 	for _i in two_need:
 		items.append(_make_two())
-	while items.size() < 10:
+	var guard: int = 0
+	while items.size() < 10 and guard < 40:
+		guard += 1
 		items.append(_roll_sectors_by_chance())
+	while items.size() < 10:
+		items.append(_make_pure())
 	_shuffle_sectors(items)
 	return items
 
@@ -323,9 +334,11 @@ func _dir_to_edge(dir_idx: int) -> int:
 # 旋轉後，幾何邊 geo_edge 由本地哪個扇形負責（每 2 邊一個扇形）
 func _sector_terrain_at(entry: Dictionary, geo_edge: int) -> int:
 	var secs: Array = entry["sectors"]
+	if secs.size() < 3:
+		return -1 # 防呆：資料不完整時不取值，避免 Index out of bounds
 	var rot: int = int(entry["rotation"])
 	var local_edge: int = (geo_edge - rot + 6) % 6
-	return int(secs[int(local_edge / 2)])
+	return int(secs[clampi(int(local_edge / 2), 0, 2)])
 
 
 # 該格 6 邊中，與鄰居扇形地形相符的邊數
@@ -602,6 +615,8 @@ func _set_label(tile: Node2D, sectors: Array, lv: int) -> void:
 	var lbl := tile.get_node_or_null("InfoLabel") as Label
 	if lbl == null:
 		return
+	if sectors.is_empty():
+		return
 	var txt := ""
 	for t in sectors:
 		txt += TERRAIN_SHORT[int(t)]
@@ -664,13 +679,16 @@ func _begin_rotate_drag() -> void:
 func _rotate_drag_step(dx: float) -> void:
 	rotate_drag_accum += dx
 	var need: float = _rotate_drag_threshold()
-	while absf(rotate_drag_accum) >= need:
+	# 最多 6 格，硬性上限避免任何情況卡死爆記憶體
+	var guard: int = 0
+	while absf(rotate_drag_accum) >= need and guard < 6:
+		guard += 1
+		var dir: float = 1.0 if rotate_drag_accum > 0.0 else -1.0
 		# 往右拖 → 扇形順時針（旋轉索引 -1），與畫面直覺一致
-		var step: int = -1 if rotate_drag_accum > 0.0 else 1
-		rotate_drag_accum -= float(step) * need
+		_rotate_preview(-1 if dir > 0.0 else 1)
+		# 用「絕對值減門檻」消耗位移，確保 accum 一定往 0 收斂
+		rotate_drag_accum -= dir * need
 		rotate_drag_moved = true
-		_rotate_preview(step)
-		# 轉完後匹配數變了，重算下一格門檻（磁吸阻力）
 		need = _rotate_drag_threshold()
 
 
@@ -788,6 +806,7 @@ func _on_hold_pressed() -> void:
 			_refresh_hold_preview()
 			_refresh_legal_hints()
 			_update_hold_button()
+			_reset_gesture_flags()
 			print("已放入閒置格")
 		return
 	# 可無限次替換（不再有每回合一次的限制）
@@ -808,10 +827,24 @@ func _on_hold_pressed() -> void:
 	_set_label(preview_tile, preview_sectors, 0)
 	pending_preview = preview_sectors.duplicate()
 	_update_hold_button()
+	# 統一「當前預覽」來源：pending_preview 必須與 preview_sectors 同步，
+	# 否則放置時會拿到替換前的舊資料（放同一塊的 bug）
+	pending_preview = preview_sectors.duplicate()
 	# 換完地形要立刻重算匹配邊與黃光提示
 	_refresh_preview_links()
 	_refresh_next_preview()
 	_refresh_hold_preview()
+	_reset_gesture_flags()
+
+
+# 替換後清掉手勢旗標，確保鏡頭拖曳與按住旋轉不會被卡住
+func _reset_gesture_flags() -> void:
+	rotate_drag_active = false
+	rotate_drag_moved = false
+	rotate_drag_accum = 0.0
+	dragging = false
+	drag_moved = false
+	drag_total = 0.0
 
 
 func _update_hold_button() -> void:
