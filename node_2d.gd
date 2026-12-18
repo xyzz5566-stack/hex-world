@@ -1183,7 +1183,9 @@ func _handle_tap(pos: Vector2) -> void:
 		return # 只能接在既有地塊旁
 	var now := Time.get_ticks_msec()
 	# 連點兩下放置：同一格、間隔 0.35 秒內，且該格已有預覽地塊
-	if preview_tile != null and preview_coord == coord and last_tap_coord == coord 			and now - last_tap_ms <= 350:
+	var is_double: bool = (preview_tile != null and preview_coord == coord
+			and last_tap_coord == coord and now - last_tap_ms <= 350)
+	if is_double:
 		last_tap_coord = Vector2i(99999, 99999) # 清掉，避免第三次點擊再觸發
 		last_tap_ms = 0
 		_on_place_pressed()
