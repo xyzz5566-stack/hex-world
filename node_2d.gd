@@ -52,9 +52,9 @@ const ROTATE_DRAG_PX := 40.0 # 每位移 40px 旋轉一格（基準值）
 const PURE_CHANCE := 0.40 # 1 種地形（如 CCC）
 const TWO_TYPE_CHANCE := 0.40 # 2 種地形（如 CCF）
 # 拖曳旋轉的磁吸門檻（依當前匹配邊數動態調整）
-const ROTATE_PX_LOOSE := 120.0 # 0～2 條邊：好轉
-const ROTATE_PX_MID := 200.0 # 3～4 條邊：有點阻力
-const ROTATE_PX_TIGHT := 280.0 # 5～6 條邊：強磁吸，防手滑
+const ROTATE_PX_LOOSE := 60.0 # 0～2 條邊：好轉
+const ROTATE_PX_MID := 90.0 # 3～4 條邊：有點阻力
+const ROTATE_PX_TIGHT := 120.0 # 5～6 條邊：磁吸，防手滑
 # 每日挑戰模式獨立的出現率（純色 / 雙色 / 三色）
 const DAILY_PURE_CHANCE := 0.20
 const DAILY_TWO_TYPE_CHANCE := 0.45
@@ -653,6 +653,8 @@ func _rotate_preview(step: int) -> void:
 		print("先點空白格產生預覽")
 		return
 	preview_rotation = ((preview_rotation + step) % 6 + 6) % 6
+	# 換方向後殘量歸零，手感才會從頭累積
+	rotate_drag_accum = 0.0
 	var fan := preview_tile.get_node_or_null("Visual/Sectors") as Node2D
 	if fan:
 		_redraw_sectors(fan, preview_sectors, preview_rotation)
@@ -690,6 +692,8 @@ func _rotate_drag_step(dx: float) -> void:
 		rotate_drag_accum -= dir * need
 		rotate_drag_moved = true
 		need = _rotate_drag_threshold()
+	# 殘量收斂：不留下超過一個門檻的庫存，避免「拖了卻不轉」的黏手感
+	rotate_drag_accum = clampf(rotate_drag_accum, -need, need)
 
 
 # 目前預覽朝向的匹配邊數 → 下一格需要的拖曳距離
@@ -794,32 +798,38 @@ func _on_place_pressed() -> void:
 func _on_hold_pressed() -> void:
 	# 開局第 1 塊就先按替換：還沒有預覽地塊時，改把待放內容送進閒置格
 	if preview_tile == null or not is_instance_valid(preview_tile):
-		# 尚未叫出預覽地塊：把「下一塊」移入保留格，再用袋子補抽新的下一塊
-		# 絕不自行隨機生成方塊塞進保留格
+		# 尚未叫出預覽地塊：只跟「下一塊」互換，不會生成重複方塊
+		if next_sectors.is_empty():
+			return
 		if hold_sectors.is_empty():
-			if next_sectors.is_empty():
-				return
-			hold_sectors = next_sectors
+			# 閒置格為空：下一塊移入閒置格，再抽新的下一塊
+			hold_sectors = next_sectors.duplicate()
 			next_sectors = _draw_sectors()
-			pending_preview = next_sectors.duplicate()
-			_refresh_next_preview()
-			_refresh_hold_preview()
-			_refresh_legal_hints()
-			_update_hold_button()
-			_reset_gesture_flags()
-			print("已放入閒置格")
+		else:
+			# 閒置格已有方塊：直接與下一塊交換（可無限次按）
+			var tmp0: Array = hold_sectors
+			hold_sectors = next_sectors.duplicate()
+			next_sectors = tmp0.duplicate()
+		# 手上要放的內容跟著新的下一塊走，避免放回剛剛換出去的那塊
+		pending_preview = next_sectors.duplicate()
+		_refresh_next_preview()
+		_refresh_hold_preview()
+		_refresh_legal_hints()
+		_update_hold_button()
+		_reset_gesture_flags()
+		print("已更新閒置格")
 		return
 	# 可無限次替換（不再有每回合一次的限制）
 	if hold_sectors.is_empty():
-		# 空保留格：把當前預覽「移入」保留格，再從下一塊拉新的預覽
-		hold_sectors = preview_sectors
-		preview_sectors = next_sectors
+		# 空保留格：當前預覽移入保留格，下一塊升為手上，再抽新的下一塊
+		hold_sectors = preview_sectors.duplicate()
+		preview_sectors = next_sectors.duplicate()
 		next_sectors = _draw_sectors()
 	else:
-		# 已有保留格：真正交換兩個陣列（搬移，不複製）
+		# 已有保留格：兩邊交換（各自複製，避免共用同一個陣列）
 		var tmp: Array = hold_sectors
-		hold_sectors = preview_sectors
-		preview_sectors = tmp
+		hold_sectors = preview_sectors.duplicate()
+		preview_sectors = tmp.duplicate()
 	# 重繪預覽扇形（不重抽座標、不動節點）
 	var fan := preview_tile.get_node_or_null("Visual/Sectors") as Node2D
 	if fan:
