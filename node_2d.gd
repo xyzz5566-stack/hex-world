@@ -269,7 +269,8 @@ func _make_tile(coord: Vector2i, sectors: Array, rotation: int) -> Node2D:
 
 
 # 底座 + 三個扇形；旋轉只改扇形頂點索引，不動節點
-func _build_hex_visual(sectors: Array, rotation: int) -> Node2D:
+# with_props=false 時只畫純色扇形（迷你預覽用）
+func _build_hex_visual(sectors: Array, rotation: int, with_props := true) -> Node2D:
 	var visual := Node2D.new()
 	visual.name = "Visual"
 
@@ -288,26 +289,154 @@ func _build_hex_visual(sectors: Array, rotation: int) -> Node2D:
 	var fan := Node2D.new()
 	fan.name = "Sectors"
 	visual.add_child(fan)
-	_redraw_sectors(fan, sectors, rotation)
+	_redraw_sectors(fan, sectors, rotation, with_props)
 	return visual
 
 
 # 依 rotation 重算 3 個扇形（120° 弧，涵蓋 2 條邊）
-func _redraw_sectors(fan: Node2D, sectors: Array, rotation: int) -> void:
+func _redraw_sectors(fan: Node2D, sectors: Array, rotation: int, with_props := true) -> void:
 	for c in fan.get_children():
 		c.queue_free()
 	var rot: int = ((rotation % 6) + 6) % 6
 	for k in 3:
 		var i0: int = (2 * k + rot) % 6
+		var v1 := _hex_vertex(i0)
+		var v2 := _hex_vertex((i0 + 1) % 6)
+		var v3 := _hex_vertex((i0 + 2) % 6)
 		var poly := Polygon2D.new()
-		poly.polygon = PackedVector2Array([
-			Vector2.ZERO,
-			_hex_vertex(i0),
-			_hex_vertex((i0 + 1) % 6),
-			_hex_vertex((i0 + 2) % 6),
-		])
+		poly.polygon = PackedVector2Array([Vector2.ZERO, v1, v2, v3])
 		poly.color = _terrain_color(int(sectors[k]))
 		fan.add_child(poly)
+		if with_props:
+			# 四邊形質心往內縮一點，讓小物件站在扇形地面上
+			var centroid := (v1 + v2 + v3) / 4.0 * 0.82
+			_add_sector_props(fan, k, int(sectors[k]), centroid)
+
+
+# 在扇形質心附近畫 1～2 個極簡立體小物件剪影
+# 只用扇形索引 k 決定擺位，重繪（旋轉）時位置穩定不亂跳
+func _add_sector_props(fan: Node2D, k: int, terrain: int, c: Vector2) -> void:
+	var tint := style_tints[terrain]
+	var sidx := style_idx[terrain]
+	# 各扇形稍微錯開，避免三塊小物件擠在同一點
+	var off := Vector2(0.0, 0.0)
+	match k:
+		1: off = Vector2(9.0, -4.0)
+		2: off = Vector2(-8.0, 5.0)
+	var p := c + off
+
+	match terrain:
+		Terrain.CITY:
+			# 淺灰白牆面，屋頂顏色依風格微調
+			var wall_col := Color(0.90, 0.90, 0.88).lerp(tint, 0.18)
+			var roof_col := Color(0.55, 0.18, 0.16) # 中國傳統：暗紅
+			var roof_h := 7.0
+			var half_w := 8.0
+			var wall_h := 7.0
+			if sidx == 1:
+				roof_col = Color(0.34, 0.42, 0.56) # 歐式：藍灰尖頂
+				roof_h = 11.0
+			elif sidx == 2:
+				roof_col = Color(0.38, 0.50, 0.62) # 美式：高瘦灰藍
+				half_w = 6.0
+				wall_h = 11.0
+				roof_h = 5.0
+			var top := p + Vector2(0.0, -wall_h)
+			_add_quad(fan, p, Vector2(half_w, wall_h), wall_col)
+			# 深色小斜屋頂（三角形）
+			var roof := Polygon2D.new()
+			roof.polygon = PackedVector2Array([
+				top + Vector2(-half_w - 1.5, 0.0),
+				top + Vector2(half_w + 1.5, 0.0),
+				top + Vector2(0.0, -roof_h),
+			])
+			roof.color = roof_col.darkened(0.15)
+			fan.add_child(roof)
+			# 第二棟更小的房子（只有部分扇形，增加變化）
+			if k != 1:
+				var q := p + Vector2(half_w + 8.0, 3.0)
+				_add_quad(fan, q, Vector2(4.5, 4.0), wall_col.darkened(0.08))
+				var r2 := Polygon2D.new()
+				r2.polygon = PackedVector2Array([
+					q + Vector2(-5.5, -4.0),
+					q + Vector2(5.5, -4.0),
+					q + Vector2(0.0, -8.0),
+				])
+				r2.color = roof_col.darkened(0.25)
+				fan.add_child(r2)
+		Terrain.FOREST:
+			# 深棕細短樹幹
+			var trunk_col := Color(0.30, 0.20, 0.13)
+			var leaf_col := Color(0.90, 0.45, 0.18) # 秋楓橘紅
+			if sidx == 1:
+				leaf_col = Color(0.32, 0.64, 0.34) # 春花翠綠
+			elif sidx == 2:
+				leaf_col = Color(0.86, 0.90, 0.92) # 冬雪灰白
+			_add_quad(fan, p, Vector2(2.0, 5.0), trunk_col)
+			var trunk_top := p + Vector2(0.0, -5.0)
+			# 兩層三角形樹冠
+			for layer in 2:
+				var ly := trunk_top + Vector2(0.0, -layer * 6.0)
+				var w := 8.0 - float(layer) * 2.5
+				var tri := Polygon2D.new()
+				tri.polygon = PackedVector2Array([
+					ly + Vector2(-w, 0.0),
+					ly + Vector2(w, 0.0),
+					ly + Vector2(0.0, -9.0),
+				])
+				tri.color = leaf_col.darkened(0.12 * layer)
+				fan.add_child(tri)
+			# 春花風格加一點粉紅花點
+			if sidx == 1:
+				var flower := Polygon2D.new()
+				var fp := trunk_top + Vector2(3.0, -11.0)
+				flower.polygon = PackedVector2Array([
+					fp + Vector2(-2.0, 0.0), fp + Vector2(0.0, -2.0),
+					fp + Vector2(2.0, 0.0), fp + Vector2(0.0, 2.0),
+				])
+				flower.color = Color(0.98, 0.74, 0.82)
+				fan.add_child(flower)
+		Terrain.LAKE:
+			# 風格 idx 0 = 冰湖（冰裂線）、1 = 藍湖（水平細波紋）
+			var icy: bool = sidx == 0
+			for i in 2:
+				var lp := p + Vector2((i - 0.5) * 5.0, i * 4.0)
+				if icy:
+					# 冰裂：斜向細短白線
+					var d := Vector2(5.0, -3.0) if i == 0 else Vector2(4.0, 3.5)
+					_add_line_quad(fan, lp, d, 0.9, Color(0.90, 0.96, 1.0, 0.85))
+				else:
+					# 藍湖：淺藍／白色水平細波紋
+					var w := 9.0 - float(i) * 2.0
+					var wave_col := Color(0.80, 0.93, 1.0, 0.9) if i == 0 else Color(0.97, 0.99, 1.0, 0.8)
+					_add_quad(fan, lp, Vector2(w, 0.8), wave_col)
+
+
+# 以中心點與半尺寸畫一個矩形（貼平斜視地面的小色塊）
+func _add_quad(parent: Node2D, center: Vector2, half: Vector2, col: Color) -> Polygon2D:
+	var q := Polygon2D.new()
+	q.polygon = PackedVector2Array([
+		center + Vector2(-half.x, -half.y),
+		center + Vector2(half.x, -half.y),
+		center + Vector2(half.x, half.y),
+		center + Vector2(-half.x, half.y),
+	])
+	q.color = col
+	parent.add_child(q)
+	return q
+
+
+# 以中心點、方向與粗細畫一條細線（冰裂紋用）
+func _add_line_quad(parent: Node2D, center: Vector2, dir: Vector2, thick: float, col: Color) -> Polygon2D:
+	var n := Vector2(-dir.y, dir.x).normalized() * thick * 0.5
+	var l := Polygon2D.new()
+	l.polygon = PackedVector2Array([
+		center - dir + n, center + dir + n,
+		center + dir - n, center - dir - n,
+	])
+	l.color = col
+	parent.add_child(l)
+	return l
 
 
 func _set_label(tile: Node2D, sectors: Array, lv: int) -> void:
@@ -673,7 +802,8 @@ func _refresh_next_preview() -> void:
 		c.queue_free()
 	if next_sectors.is_empty():
 		return
-	next_preview.add_child(_build_hex_visual(next_sectors, 0))
+	# 迷你預覽維持純色簡潔，不畫小物件也不影響點擊
+	next_preview.add_child(_build_hex_visual(next_sectors, 0, false))
 
 
 func _build_ui() -> void:
