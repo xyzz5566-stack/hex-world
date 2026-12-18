@@ -52,9 +52,9 @@ const ROTATE_DRAG_PX := 40.0 # 每位移 40px 旋轉一格（基準值）
 const PURE_CHANCE := 0.40 # 1 種地形（如 CCC）
 const TWO_TYPE_CHANCE := 0.40 # 2 種地形（如 CCF）
 # 拖曳旋轉的磁吸門檻（依當前匹配邊數動態調整）
-const ROTATE_PX_LOOSE := 60.0 # 0～2 條邊：好轉
-const ROTATE_PX_MID := 90.0 # 3～4 條邊：有點阻力
-const ROTATE_PX_TIGHT := 120.0 # 5～6 條邊：磁吸，防手滑
+const ROTATE_PX_LOOSE := 55.0 # 0～2 條邊：好轉
+const ROTATE_PX_MID := 80.0 # 3～4 條邊：有點阻力
+const ROTATE_PX_TIGHT := 110.0 # 5～6 條邊：磁吸，防手滑
 # 每日挑戰模式獨立的出現率（純色 / 雙色 / 三色）
 const DAILY_PURE_CHANCE := 0.20
 const DAILY_TWO_TYPE_CHANCE := 0.45
@@ -632,13 +632,17 @@ func _show_preview(coord: Vector2i) -> void:
 	if not had_preview:
 		preview_rotation = 0
 	preview_coord = coord
-	# 用「下一塊」的地形，放置後才補抽新的一組
-	if next_sectors.is_empty():
+	# 資料來源優先序：手牌(pending) > 下一塊(next)。
+	# 只有真的沒有手牌時，才把「下一塊」升到手上並補抽，兩者永遠不同份。
+	if not pending_preview.is_empty():
+		preview_sectors = pending_preview.duplicate()
+	else:
+		if next_sectors.is_empty():
+			next_sectors = _draw_sectors()
+		preview_sectors = next_sectors.duplicate()
 		next_sectors = _draw_sectors()
-	# 換格沿用待放內容（含保留格交換結果）；沒有才從「下一塊」取
-	if pending_preview.is_empty():
-		pending_preview = next_sectors.duplicate()
-	preview_sectors = pending_preview.duplicate()
+		_refresh_next_preview()
+	pending_preview = preview_sectors.duplicate()
 	# 換格時保留目前朝向，避免旋轉成果被清掉
 	preview_tile = _make_tile(coord, preview_sectors, preview_rotation)
 	preview_tile.modulate = Color(1, 1, 1, 0.55)
@@ -653,8 +657,6 @@ func _rotate_preview(step: int) -> void:
 		print("先點空白格產生預覽")
 		return
 	preview_rotation = ((preview_rotation + step) % 6 + 6) % 6
-	# 換方向後殘量歸零，手感才會從頭累積
-	rotate_drag_accum = 0.0
 	var fan := preview_tile.get_node_or_null("Visual/Sectors") as Node2D
 	if fan:
 		_redraw_sectors(fan, preview_sectors, preview_rotation)
@@ -662,10 +664,12 @@ func _rotate_preview(step: int) -> void:
 
 
 func _on_rotate_pressed() -> void:
+	rotate_drag_accum = 0.0 # 按鈕旋轉不沿用拖曳殘量
 	_rotate_preview(1)
 
 
 func _on_rotate_left_pressed() -> void:
+	rotate_drag_accum = 0.0
 	_rotate_preview(-1)
 
 
@@ -687,13 +691,13 @@ func _rotate_drag_step(dx: float) -> void:
 		guard += 1
 		var dir: float = 1.0 if rotate_drag_accum > 0.0 else -1.0
 		# 往右拖 → 扇形順時針（旋轉索引 -1），與畫面直覺一致
-		_rotate_preview(-1 if dir > 0.0 else 1)
-		# 用「絕對值減門檻」消耗位移，確保 accum 一定往 0 收斂
-		rotate_drag_accum -= dir * need
+		rotate_drag_accum -= dir * need # 先消耗，確保一定往 0 收斂
 		rotate_drag_moved = true
+		_rotate_preview(-1 if dir > 0.0 else 1)
+		# 轉完重算門檻（磁吸阻力會改變）
 		need = _rotate_drag_threshold()
-	# 殘量收斂：不留下超過一個門檻的庫存，避免「拖了卻不轉」的黏手感
-	rotate_drag_accum = clampf(rotate_drag_accum, -need, need)
+	# 殘量不囤積：最多保留不到一個門檻
+	rotate_drag_accum = clampf(rotate_drag_accum, -need * 0.99, need * 0.99)
 
 
 # 目前預覽朝向的匹配邊數 → 下一格需要的拖曳距離
@@ -742,9 +746,11 @@ func _on_place_pressed() -> void:
 	tile.modulate = Color(1, 1, 1, 1)
 	preview_tile = null
 	var secs: Array = preview_sectors.duplicate()
-	# 本塊放置後從袋子補抽新的「下一塊」
-	next_sectors = _draw_sectors()
+	# 放掉手上這塊後，舊「下一塊」升為手牌，再補抽新的下一塊
 	pending_preview = next_sectors.duplicate()
+	next_sectors = _draw_sectors()
+	preview_sectors = pending_preview.duplicate()
+	_refresh_next_preview()
 	# 放置後刷新替換按鈕狀態
 	_update_hold_button()
 	grid_data[coord] = {
@@ -798,20 +804,21 @@ func _on_place_pressed() -> void:
 func _on_hold_pressed() -> void:
 	# 開局第 1 塊就先按替換：還沒有預覽地塊時，改把待放內容送進閒置格
 	if preview_tile == null or not is_instance_valid(preview_tile):
-		# 尚未叫出預覽地塊：只跟「下一塊」互換，不會生成重複方塊
-		if next_sectors.is_empty():
+		# 尚未叫出預覽地塊：手牌與閒置格互換，兩者永遠是不同份資料
+		var hand: Array = pending_preview if not pending_preview.is_empty() else next_sectors
+		if hand.is_empty():
 			return
 		if hold_sectors.is_empty():
-			# 閒置格為空：下一塊移入閒置格，再抽新的下一塊
-			hold_sectors = next_sectors.duplicate()
+			# 閒置格為空：手牌移入閒置格，下一塊升為手牌，再補抽新的下一塊
+			hold_sectors = hand.duplicate()
+			pending_preview = next_sectors.duplicate()
 			next_sectors = _draw_sectors()
 		else:
-			# 閒置格已有方塊：直接與下一塊交換（可無限次按）
+			# 閒置格已有方塊：與手牌真正交換
 			var tmp0: Array = hold_sectors
-			hold_sectors = next_sectors.duplicate()
-			next_sectors = tmp0.duplicate()
-		# 手上要放的內容跟著新的下一塊走，避免放回剛剛換出去的那塊
-		pending_preview = next_sectors.duplicate()
+			hold_sectors = hand.duplicate()
+			pending_preview = tmp0.duplicate()
+		preview_sectors = pending_preview.duplicate()
 		_refresh_next_preview()
 		_refresh_hold_preview()
 		_refresh_legal_hints()
