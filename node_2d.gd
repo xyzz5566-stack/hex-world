@@ -143,6 +143,13 @@ func _next_terrain() -> int:
 	return rng.randi() % 3
 
 
+# 地形最終色：基色 × 本局風格色調（明確回傳 Color，避免型別推斷失敗）
+func _terrain_color(terrain: int) -> Color:
+	var base: Color = TERRAIN_COLORS[terrain]
+	var tint: Color = style_tints[terrain]
+	return base * tint
+
+
 # ---------- 座標換算 ----------
 
 func _hex_to_pixel(c: Vector2i) -> Vector2:
@@ -187,7 +194,7 @@ func _make_tile(coord: Vector2i, terrain: int, rotation: int) -> Node2D:
 
 	var poly := Polygon2D.new()
 	poly.polygon = _hex_points()
-	poly.color = TERRAIN_COLORS[terrain] * style_tints[terrain]
+	poly.color = _terrain_color(terrain)
 	tile.add_child(poly)
 
 	var lbl := Label.new()
@@ -417,7 +424,7 @@ func _draw_edge_links() -> void:
 		for d in [DIRS[0], DIRS[1], DIRS[2]]:
 			var nb: Vector2i = coord + d
 			if grid_data.has(nb) and int(grid_data[nb]["terrain"]) == terrain:
-				var col := TERRAIN_COLORS[terrain] * style_tints[terrain]
+				var col: Color = _terrain_color(terrain)
 				col.a = 0.45
 				_draw_link(edge_links, coord, nb, col, 18.0)
 
