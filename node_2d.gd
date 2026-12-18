@@ -87,6 +87,8 @@ var mode_button: Button = null
 
 # 連線提示與邊緣融合圖層
 var hint_layer: Node2D = null # 合法空位的淡色六邊提示
+var bag: Array = [] # 保底抽牌袋（每 10 塊一袋）
+var last_sectors: Array = [] # 上一塊抽到的地形（無限模式防連抽用）
 var mode_states := {} # { is_daily_mode(bool): 盤面快照 }，切換模式時各自保留進度
 var preview_links: Node2D = null # 預覽時的即時連線提示
 var edge_links: Node2D = null # 已放置地塊的同地形連通色帶
@@ -104,8 +106,25 @@ func _ready() -> void:
 	edge_links = Node2D.new()
 	edge_links.name = "EdgeLinks"
 	add_child(edge_links)
+	_apply_ui_font()
 	_build_ui()
 	_start_round()
+
+
+# 套用中文字型（從 slime-idle 複製而來），避免網頁版亂碼
+func _apply_ui_font() -> void:
+	var path := "res://assets/fonts/ui_font.ttf"
+	if not FileAccess.file_exists(path):
+		return
+	var f := FontFile.new()
+	f.data = FileAccess.get_file_as_bytes(path)
+	if f.data.is_empty():
+		return
+	var th := Theme.new()
+	th.default_font = f
+	th.default_font_size = 24
+	# 套到視窗根層，所有 Label / Button 都吃得到
+	get_window().theme = th
 
 
 # 開新一局：清空地圖、重設分數與種子
@@ -138,7 +157,9 @@ func _start_round() -> void:
 		rng.randomize()
 		tiles_left = -1
 	_roll_styles()
-	next_sectors = _random_sectors()
+	bag = []
+	last_sectors = []
+	next_sectors = _draw_sectors()
 	# 新局清空保留格並解鎖
 	pending_preview = []
 	hold_sectors = []
@@ -180,23 +201,104 @@ func _next_terrain() -> int:
 	return rng.randi() % 3
 
 
-# 依權重抽 3 個扇形地形：40% 純色、40% 兩種、20% 三種（共用本局 rng）
+# 依本模式權重抽 3 個扇形地形（不經袋子，袋子補牌用）
 func _random_sectors() -> Array:
-	# 每日挑戰較難：純色少、雙色多；無限模式維持 40/40/20
+	return _roll_sectors_by_chance()
+
+
+# ---------- 保底抽牌袋（每 10 塊一袋） ----------
+
+# 從袋子抽下一塊；用完自動補袋並洗牌
+func _draw_sectors() -> Array:
+	if bag.is_empty():
+		bag = _build_bag()
+	var pick: Array = bag.pop_front()
+	if not is_daily_mode:
+		# 無限模式防連抽：同樣的純色、或連續兩個三色都不行
+		if _violates_streak(pick, last_sectors):
+			var swapped := false
+			for i in bag.size():
+				if not _violates_streak(bag[i], last_sectors) and not _violates_streak(pick, bag[i]):
+					var tmp = bag[i]
+					bag[i] = pick
+					pick = tmp
+					swapped = true
+					break
+			if not swapped:
+				# 袋內都不合：重抽（最多幾次，避免無限迴圈）
+				for _i in 8:
+					var cand: Array = _random_sectors()
+					if not _violates_streak(cand, last_sectors):
+						pick = cand
+						break
+	last_sectors = pick.duplicate()
+	return pick
+
+
+# 判斷新的一塊是否違反連續限制（僅無限模式使用）
+func _violates_streak(cand: Array, prev: Array) -> bool:
+	if prev.is_empty() or cand.is_empty():
+		return false
+	var kind_c: int = _sector_kind(cand)
+	var kind_p: int = _sector_kind(prev)
+	if kind_c == 3 and kind_p == 3:
+		return true # 不可連續兩個三色
+	if kind_c == 1 and kind_p == 1:
+		# 純色時：地形一模一樣才禁止
+		return int(cand[0]) == int(prev[0])
+	return false
+
+
+# 1 = 純色、2 = 兩種、3 = 三種
+func _sector_kind(secs: Array) -> int:
+	var uniq := {}
+	for t in secs:
+		uniq[int(t)] = true
+	return uniq.size()
+
+
+# 建立一袋 10 塊：必含指定數量，其餘依本模式機率補齊後洗牌
+func _build_bag() -> Array:
+	var three_need: int = 3 if is_daily_mode else 1
+	var two_need: int = 3 if is_daily_mode else 2
+	var items: Array = []
+	for _i in three_need:
+		items.append(_make_three())
+	for _i in two_need:
+		items.append(_make_two())
+	while items.size() < 10:
+		items.append(_roll_sectors_by_chance())
+	_shuffle_sectors(items)
+	return items
+
+
+# 依本模式機率抽一塊（純色 / 雙色 / 三色）
+func _roll_sectors_by_chance() -> Array:
 	var pure_chance: float = DAILY_PURE_CHANCE if is_daily_mode else PURE_CHANCE
 	var two_chance: float = DAILY_TWO_TYPE_CHANCE if is_daily_mode else TWO_TYPE_CHANCE
 	var roll: float = rng.randf()
 	if roll < pure_chance:
-		# 純色：3 個扇形同一種地形
-		var only: int = _next_terrain()
-		return [only, only, only]
-	var secs: Array = [_next_terrain(), _next_terrain(), _next_terrain()]
+		return _make_pure()
 	if roll < pure_chance + two_chance:
-		# 兩種地形：先挑一組兩相異地形，第三格從中隨機，再洗牌
-		var a: int = _next_terrain()
-		var b: int = (a + 1 + rng.randi() % 2) % 3 # 保證與 a 不同
-		secs = [a, b, a if rng.randf() < 0.5 else b]
-	# 其餘 20%：三種各一，順序隨機洗牌
+		return _make_two()
+	return _make_three()
+
+
+func _make_pure() -> Array:
+	var only: int = _next_terrain()
+	return [only, only, only]
+
+
+func _make_two() -> Array:
+	var a: int = _next_terrain()
+	var b: int = (a + 1 + rng.randi() % 2) % 3 # 保證與 a 不同
+	var secs: Array = [a, b, a if rng.randf() < 0.5 else b]
+	_shuffle_sectors(secs)
+	return secs
+
+
+func _make_three() -> Array:
+	var secs: Array = [0, 1, 2]
 	_shuffle_sectors(secs)
 	return secs
 
@@ -514,7 +616,7 @@ func _show_preview(coord: Vector2i) -> void:
 	preview_coord = coord
 	# 用「下一塊」的地形，放置後才補抽新的一組
 	if next_sectors.is_empty():
-		next_sectors = _random_sectors()
+		next_sectors = _draw_sectors()
 	# 換格沿用待放內容（含保留格交換結果）；沒有才從「下一塊」取
 	if pending_preview.is_empty():
 		pending_preview = next_sectors.duplicate()
@@ -612,8 +714,8 @@ func _on_place_pressed() -> void:
 	tile.modulate = Color(1, 1, 1, 1)
 	preview_tile = null
 	var secs: Array = preview_sectors.duplicate()
-	# 本塊放置後補抽新的「下一塊」
-	next_sectors = _random_sectors()
+	# 本塊放置後從袋子補抽新的「下一塊」
+	next_sectors = _draw_sectors()
 	pending_preview = next_sectors.duplicate()
 	# 放置後刷新替換按鈕狀態
 	_update_hold_button()
@@ -666,15 +768,23 @@ func _on_place_pressed() -> void:
 
 # 把當前預覽存進保留格；已有保留格則與之交換
 func _on_hold_pressed() -> void:
+	# 開局第 1 塊就先按替換：還沒有預覽地塊時，改把待放內容送進閒置格
 	if preview_tile == null or not is_instance_valid(preview_tile):
-		print("先點空白格產生預覽")
+		if hold_sectors.is_empty():
+			hold_sectors = pending_preview if not pending_preview.is_empty() else next_sectors
+			next_sectors = _draw_sectors()
+			pending_preview = next_sectors.duplicate()
+			_refresh_next_preview()
+			_refresh_hold_preview()
+			_update_hold_button()
+			print("已放入閒置格")
 		return
 	# 可無限次替換（不再有每回合一次的限制）
 	if hold_sectors.is_empty():
 		# 空保留格：把當前預覽「移入」保留格，再從下一塊拉新的預覽
 		hold_sectors = preview_sectors
 		preview_sectors = next_sectors
-		next_sectors = _random_sectors()
+		next_sectors = _draw_sectors()
 	else:
 		# 已有保留格：真正交換兩個陣列（搬移，不複製）
 		var tmp: Array = hold_sectors
@@ -1262,6 +1372,8 @@ func _save_mode_state(mode: bool) -> void:
 		"pending_preview": pending_preview.duplicate(),
 		"hold_sectors": hold_sectors.duplicate(),
 		"next_sectors": next_sectors.duplicate(),
+		"bag": bag.duplicate(true),
+		"last_sectors": last_sectors.duplicate(),
 		"style_idx": style_idx.duplicate(),
 		"style_tints": style_tints.duplicate(),
 		"rng_seed": rng.seed,
@@ -1293,6 +1405,8 @@ func _load_mode_state(mode: bool) -> void:
 	pending_preview = st["pending_preview"]
 	hold_sectors = st["hold_sectors"]
 	next_sectors = st["next_sectors"]
+	bag = st.get("bag", [])
+	last_sectors = st.get("last_sectors", [])
 	style_idx = st["style_idx"]
 	style_tints = st["style_tints"]
 	daily_seed = int(st["daily_seed"])
