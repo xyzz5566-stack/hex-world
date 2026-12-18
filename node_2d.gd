@@ -770,12 +770,19 @@ func _on_place_pressed() -> void:
 func _on_hold_pressed() -> void:
 	# 開局第 1 塊就先按替換：還沒有預覽地塊時，改把待放內容送進閒置格
 	if preview_tile == null or not is_instance_valid(preview_tile):
+		# 尚未點地圖叫出預覽：只要還有待放/下一塊就能先塞進保留格
 		if hold_sectors.is_empty():
-			hold_sectors = pending_preview if not pending_preview.is_empty() else next_sectors
+			var src: Array = pending_preview if not pending_preview.is_empty() else next_sectors
+			if src.is_empty():
+				return
+			hold_sectors = src
+			if pending_preview.is_empty():
+				pending_preview = next_sectors
 			next_sectors = _draw_sectors()
 			pending_preview = next_sectors.duplicate()
 			_refresh_next_preview()
 			_refresh_hold_preview()
+			_refresh_legal_hints()
 			_update_hold_button()
 			print("已放入閒置格")
 		return
@@ -797,6 +804,8 @@ func _on_hold_pressed() -> void:
 	_set_label(preview_tile, preview_sectors, 0)
 	pending_preview = preview_sectors.duplicate()
 	_update_hold_button()
+	# 換完地形要立刻重算匹配邊與黃光提示
+	_refresh_preview_links()
 	_refresh_next_preview()
 	_refresh_hold_preview()
 
@@ -804,7 +813,9 @@ func _on_hold_pressed() -> void:
 func _update_hold_button() -> void:
 	if hold_button == null or not is_instance_valid(hold_button):
 		return
-	hold_button.disabled = hold_sectors.is_empty() and preview_tile == null
+	# 只要有預覽地塊或還有待放/下一塊，就允許替換
+	var has_src: bool = preview_tile != null or not pending_preview.is_empty() or not next_sectors.is_empty()
+	hold_button.disabled = not has_src
 	hold_button.text = "替換"
 
 
@@ -959,7 +970,7 @@ func _refresh_preview_links() -> void:
 		var mine: int = _sector_terrain_at(entry, _dir_to_edge(i))
 		var theirs: int = _sector_terrain_at(grid_data[nb], _dir_to_edge((i + 3) % 6))
 		if mine == theirs:
-			_draw_link(preview_links, preview_coord, nb, Color(1, 1, 0.6, 0.95), 12.0)
+			_draw_link(preview_links, preview_coord, nb, Color(1, 1, 0.6, 0.95), 6.0)
 func _clear_preview_links() -> void:
 	if preview_links == null:
 		return
@@ -1026,11 +1037,11 @@ func _draw_link(parent: Node2D, a: Vector2i, b: Vector2i, color: Color, width: f
 	var pa: Vector2 = _hex_vertex((-1 - di + 12) % 6)
 	var pb: Vector2 = _hex_vertex((-di + 12) % 6)
 	var center: Vector2 = _hex_center(a)
-	# 兩端各往外延伸一點，讓色帶跨過角落縫隙
-	var edge_dir: Vector2 = (pb - pa).normalized() * 4.0
+	# 嚴格限制在頂面這條邊的兩個頂點之間，兩端各內縮 10%，
+	# 不外延、不跨越鄰格，避免出現延伸到側面／底座的怪條
 	var line := Line2D.new()
-	line.add_point(center + pa - edge_dir)
-	line.add_point(center + pb + edge_dir)
+	line.add_point(center + pa.lerp(pb, 0.10))
+	line.add_point(center + pa.lerp(pb, 0.90))
 	line.width = width
 	line.default_color = color
 	line.begin_cap_mode = Line2D.LINE_CAP_ROUND
@@ -1061,7 +1072,7 @@ func _draw_edge_links() -> void:
 				continue
 			var col: Color = _terrain_color(t1).lightened(0.12)
 			col.a = 0.85
-			_draw_link(edge_links, coord, nb, col, 14.0)
+			_draw_link(edge_links, coord, nb, col, 7.0)
 # ---------- 觸控輸入：拖曳、縮放、點擊 ----------
 
 func _screen_to_world(pos: Vector2) -> Vector2:
