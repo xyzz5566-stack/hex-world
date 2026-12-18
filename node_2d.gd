@@ -74,12 +74,17 @@ var round_over := false
 var mode_button: Button = null
 
 # 連線提示與邊緣融合圖層
+var hint_layer: Node2D = null # 合法空位的淡色六邊提示
 var preview_links: Node2D = null # 預覽時的即時連線提示
 var edge_links: Node2D = null # 已放置地塊的同地形連通色帶
 
 
 func _ready() -> void:
 	camera = get_node_or_null("Camera2D") as Camera2D
+	hint_layer = Node2D.new()
+	hint_layer.name = "LegalHints"
+	hint_layer.z_index = -300 # 永遠畫在地塊與底座之後
+	add_child(hint_layer)
 	preview_links = Node2D.new()
 	preview_links.name = "PreviewLinks"
 	add_child(preview_links)
@@ -136,6 +141,7 @@ func _start_round() -> void:
 		_recalculate_tile_and_neighbors(c, false)
 	_draw_edge_links()
 	_refresh_next_preview()
+	_refresh_legal_hints()
 	_update_hud()
 
 
@@ -481,6 +487,7 @@ func _show_preview(coord: Vector2i) -> void:
 	preview_tile.modulate = Color(1, 1, 1, 0.55)
 	_set_label(preview_tile, preview_sectors, 0)
 	_refresh_preview_links()
+	_refresh_legal_hints()
 
 
 func _on_rotate_pressed() -> void:
@@ -523,16 +530,28 @@ func _on_place_pressed() -> void:
 	}
 	place_order.append(coord)
 	# 計分：基礎 10 + 每條相符邊 10 + 六邊全中額外 50
-	var matched := _count_edge_matches(coord)
+	var matched: int = _count_edge_matches(coord)
 	var gained := 10 + matched * 10 + (50 if matched >= 6 else 0)
 	grid_data[coord]["score"] = gained
 	score += gained
 	_clear_preview_links()
-	_bounce_in(tile)
+	# 3 連以上彈跳加大，完美匹配更明顯
+	_bounce_in(tile, 1.18 if matched >= 3 else 1.1)
 	var pop_text := "+%d" % gained
+	var pop_col := Color(1, 0.95, 0.55)
 	if matched >= 6:
-		pop_text = "6連 +%d!" % gained
-	_float_score(coord, pop_text)
+		pop_text = "6邊完美 +%d!" % gained
+		pop_col = Color(1, 0.92, 0.35)
+	elif matched >= 3:
+		pop_text = "%d連 +%d!" % [matched, gained]
+		pop_col = Color(1, 0.84, 0.30)
+	_float_score(coord, pop_text, pop_col)
+	# 六邊完美匹配：額外贈送 1 次免費復原
+	if matched >= 6:
+		free_undo_left += 1
+		if undo_button:
+			undo_button.text = "復原 (%d)" % free_undo_left
+		_float_score(coord + Vector2i(0, -1), "+1 復原", Color(0.55, 1.0, 0.75), 0.35)
 	if score > highest_score:
 		highest_score = score
 	# 每 100 分 1 顆寶石（以歷史最高分計算，復原不會重複刷）
@@ -547,6 +566,7 @@ func _on_place_pressed() -> void:
 	# 同步右下「下一塊」與左下「保留格」預覽
 	_refresh_next_preview()
 	_refresh_hold_preview()
+	_refresh_legal_hints()
 	_update_hud()
 
 
@@ -656,6 +676,7 @@ func _on_undo_pressed() -> void:
 	undo_button.text = "復原 (%d)" % free_undo_left
 	_recalculate_tile_and_neighbors(coord, false)
 	_draw_edge_links()
+	_refresh_legal_hints()
 	_update_hud()
 
 
@@ -689,22 +710,22 @@ func _pop(node: Node2D) -> void:
 
 
 # 確認放置的彈跳：0.7 -> 1.1 -> 1.0，總時長約 0.2 秒
-func _bounce_in(node: Node2D) -> void:
+func _bounce_in(node: Node2D, peak := 1.1) -> void:
 	node.scale = Vector2(0.7, 0.7)
 	var tw := create_tween()
-	tw.tween_property(node, "scale", Vector2(1.1, 1.1), 0.1).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+	tw.tween_property(node, "scale", Vector2(peak, peak), 0.1).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
 	tw.tween_property(node, "scale", Vector2.ONE, 0.1)
 
 
 # 得分跳字：往上飄並淡出後移除
-func _float_score(coord: Vector2i, text: String) -> void:
+func _float_score(coord: Vector2i, text: String, col := Color(1, 0.95, 0.55), delay := 0.0) -> void:
 	var lbl := Label.new()
 	lbl.text = text
 	lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	lbl.size = Vector2(160, 40)
 	lbl.position = _hex_to_pixel(coord) + Vector2(-80, -HEX_SIZE * 0.8)
 	lbl.add_theme_font_size_override("font_size", 30)
-	lbl.add_theme_color_override("font_color", Color(1, 0.95, 0.55))
+	lbl.add_theme_color_override("font_color", col)
 	lbl.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.85))
 	lbl.add_theme_constant_override("outline_size", 5)
 	add_child(lbl)
@@ -713,7 +734,7 @@ func _float_score(coord: Vector2i, text: String) -> void:
 	lbl.scale = Vector2(0.6, 0.6)
 	var tw := create_tween()
 	tw.set_parallel(true)
-	tw.tween_property(lbl, "scale", Vector2(1.15, 1.15), 0.12).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+	tw.tween_property(lbl, "scale", Vector2(1.15, 1.15), 0.12).set_delay(delay).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
 	tw.tween_property(lbl, "position:y", lbl.position.y - 70.0, 0.7)
 	tw.tween_property(lbl, "modulate:a", 0.0, 0.7).set_delay(0.15)
 	tw.chain().tween_callback(lbl.queue_free)
@@ -754,6 +775,55 @@ func _clear_preview_links() -> void:
 		return
 	for c in preview_links.get_children():
 		c.queue_free()
+
+
+# ---------- 合法空位提示 ----------
+
+# 掃出所有「空格且至少一塊鄰居」的位置，畫淡色六邊框與小「+」
+func _refresh_legal_hints() -> void:
+	if hint_layer == null or not is_instance_valid(hint_layer):
+		return
+	for c in hint_layer.get_children():
+		c.queue_free()
+	var seen := {}
+	for coord in grid_data.keys():
+		for d in DIRS:
+			var nb: Vector2i = coord + d
+			if grid_data.has(nb) or seen.has(nb):
+				continue
+			seen[nb] = true
+			_draw_legal_hint(nb)
+
+
+func _draw_legal_hint(coord: Vector2i) -> void:
+	var center: Vector2 = _hex_center(coord)
+	var pts := _hex_points()
+	# 半透明填色，讓空格微微發亮
+	var fill := Polygon2D.new()
+	fill.polygon = pts
+	fill.position = center
+	fill.color = Color(1, 1, 1, 0.05)
+	hint_layer.add_child(fill)
+	# 淡色外框（封閉折線）
+	var outline := Line2D.new()
+	var loop: Array = pts.duplicate()
+	loop.append(pts[0])
+	outline.points = PackedVector2Array(loop)
+	outline.position = center
+	outline.width = 2.0
+	outline.default_color = Color(1, 1, 1, 0.22)
+	outline.antialiased = true
+	hint_layer.add_child(outline)
+	# 中央小「+」記號
+	var arm := 7.0
+	for v in [Vector2(arm, 0.0), Vector2(0.0, arm)]:
+		var bar := Line2D.new()
+		bar.add_point(center - v)
+		bar.add_point(center + v)
+		bar.width = 2.5
+		bar.default_color = Color(1, 1, 1, 0.26)
+		bar.antialiased = true
+		hint_layer.add_child(bar)
 
 
 # 在 a、b 兩格的共用邊上畫色帶：貼平斜視地面、只佔接縫處
@@ -893,6 +963,16 @@ func _handle_tap(pos: Vector2) -> void:
 	_show_preview(coord)
 
 
+# 鏡頭平滑回到原點並恢復 1 倍縮放（0.25 秒）
+func _on_center_pressed() -> void:
+	if camera == null:
+		return
+	var tw := create_tween()
+	tw.set_parallel(true)
+	tw.tween_property(camera, "position", Vector2.ZERO, 0.25).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
+	tw.tween_property(camera, "zoom", Vector2.ONE, 0.25).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
+
+
 # 空白格且至少有一個已放置鄰居才算合法
 func _is_legal_spot(coord: Vector2i) -> bool:
 	for d in DIRS:
@@ -988,6 +1068,19 @@ func _build_ui() -> void:
 	mode_button.add_theme_font_size_override("font_size", 18)
 	mode_button.pressed.connect(_on_mode_pressed)
 	root.add_child(mode_button)
+
+	# 鏡頭回中心：拖太遠或雙指縮放後一鍵復位
+	var center_btn := Button.new()
+	center_btn.text = "回中心"
+	center_btn.anchor_left = 1.0
+	center_btn.anchor_right = 1.0
+	center_btn.offset_left = -140.0
+	center_btn.offset_right = -20.0
+	center_btn.offset_top = 88.0
+	center_btn.offset_bottom = 132.0
+	center_btn.add_theme_font_size_override("font_size", 18)
+	center_btn.pressed.connect(_on_center_pressed)
+	root.add_child(center_btn)
 
 	var rotate_btn := _make_button("旋轉")
 	rotate_btn.pressed.connect(_on_rotate_pressed)
