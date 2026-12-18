@@ -13,6 +13,19 @@ const TERRAIN_COLORS := [
 ]
 const TERRAIN_SHORT := ["C", "F", "L"]
 
+# 每局隨機風格主題（各抽 1 種，未來對應換圖）
+const STYLE_NAMES := [
+	["中國傳統", "歐式城堡", "美式摩天樓"],
+	["秋楓", "春花", "冬雪"],
+	["冰湖", "藍湖"],
+]
+# 風格色調（乘上地形基色做微調）
+const STYLE_TINTS := [
+	[Color(0.95, 0.74, 0.56), Color(0.86, 0.87, 0.92), Color(0.62, 0.75, 0.95)],
+	[Color(1.0, 0.62, 0.28), Color(0.95, 0.78, 0.86), Color(0.84, 0.93, 1.0)],
+	[Color(0.78, 0.93, 1.0), Color(0.36, 0.62, 0.95)],
+]
+
 var grid_data := {} # { Vector2i: { terrain, rotation, node, match_count } }
 var place_order: Array[Vector2i] = []
 
@@ -43,29 +56,75 @@ var is_daily_mode := false
 var daily_seed := 0
 var rng := RandomNumberGenerator.new()
 
+# 每局風格與寶石里程碑
+var style_idx := [0, 0, 0]
+var style_tints := [Color.WHITE, Color.WHITE, Color.WHITE]
+var gems := 0
+var highest_score := 0 # 復原不回退，避免重複刷寶石
+var round_over := false
+var mode_button: Button = null
+
 
 func _ready() -> void:
 	camera = get_node_or_null("Camera2D") as Camera2D
-	_init_daily_seed()
-	# 三塊測試地塊
-	_make_tile(Vector2i(0, 0), Terrain.CITY, 0)
-	_make_tile(Vector2i(1, 0), Terrain.FOREST, 0)
-	_make_tile(Vector2i(0, 1), Terrain.LAKE, 0)
-	for c in [Vector2i(0, 0), Vector2i(1, 0), Vector2i(0, 1)]:
-		_recalculate_tile_and_neighbors(c, false)
 	_build_ui()
-	_update_hud()
+	_start_round()
 
 
-# 每日挑戰固定種子：YYYYMMDD 轉整數
-func _init_daily_seed() -> void:
+# 開新一局：清空地圖、重設分數與種子
+func _start_round() -> void:
+	for c in grid_data.keys():
+		var n: Node2D = grid_data[c]["node"]
+		if is_instance_valid(n):
+			n.queue_free()
+	grid_data.clear()
+	place_order.clear()
+	if preview_tile and is_instance_valid(preview_tile):
+		preview_tile.queue_free()
+	preview_tile = null
+	round_over = false
+	score = 0
+	highest_score = 0
+	gems = 0
+	free_undo_left = 5
+	if undo_button:
+		undo_button.text = "復原 (%d)" % free_undo_left
+
+	# 每日模式固定當天種子，無限模式每局隨機
+	rng = RandomNumberGenerator.new()
 	daily_seed = int(Time.get_date_string_from_system().replace("-", ""))
 	if is_daily_mode:
 		rng.seed = daily_seed
+		tiles_left = 60
 	else:
 		rng.randomize()
-	if is_daily_mode:
-		tiles_left = 60
+		tiles_left = -1
+	_roll_styles()
+
+	# 三塊起始地塊（不列入復原紀錄）
+	_place_initial(Vector2i(0, 0), Terrain.CITY)
+	_place_initial(Vector2i(1, 0), Terrain.FOREST)
+	_place_initial(Vector2i(0, 1), Terrain.LAKE)
+	for c in [Vector2i(0, 0), Vector2i(1, 0), Vector2i(0, 1)]:
+		_recalculate_tile_and_neighbors(c, false)
+	_update_hud()
+
+
+# 每局抽一次三種地形風格
+func _roll_styles() -> void:
+	for t in 3:
+		style_idx[t] = rng.randi() % STYLE_NAMES[t].size()
+		style_tints[t] = STYLE_TINTS[t][style_idx[t]]
+
+
+func _place_initial(coord: Vector2i, terrain: int) -> void:
+	grid_data[coord] = {
+		"terrain": terrain,
+		"rotation": 0,
+		"node": _make_tile(coord, terrain, 0),
+		"match_count": 0,
+		"score": 0,
+	}
 
 
 func _next_terrain() -> int:
@@ -116,7 +175,7 @@ func _make_tile(coord: Vector2i, terrain: int, rotation: int) -> Node2D:
 
 	var poly := Polygon2D.new()
 	poly.polygon = _hex_points()
-	poly.color = TERRAIN_COLORS[terrain]
+	poly.color = TERRAIN_COLORS[terrain] * style_tints[terrain]
 	tile.add_child(poly)
 
 	var lbl := Label.new()
@@ -168,8 +227,8 @@ func _on_place_pressed() -> void:
 	if preview_tile == null:
 		print("沒有預覽地塊")
 		return
-	if is_daily_mode and tiles_left <= 0:
-		print("每日地塊已用盡")
+	if round_over:
+		print("本局已結束，請切換模式或重開")
 		return
 	var coord := preview_coord
 	var tile := preview_tile
@@ -192,8 +251,15 @@ func _on_place_pressed() -> void:
 	var gained := 10 + same * 10 + (50 if same >= 6 else 0)
 	grid_data[coord]["score"] = gained
 	score += gained
+	if score > highest_score:
+		highest_score = score
+	# 每 100 分 1 顆寶石（以歷史最高分計算，復原不會重複刷）
+	gems = int(highest_score / 100.0)
 	if is_daily_mode:
 		tiles_left -= 1
+		if tiles_left <= 0:
+			round_over = true
+			print("本局結束：每日 60 格已用盡，總分 %d" % score)
 	_recalculate_tile_and_neighbors(coord, true)
 	_update_hud()
 
@@ -208,10 +274,11 @@ func _on_undo_pressed() -> void:
 	grid_data.erase(coord)
 	if is_instance_valid(tile):
 		tile.queue_free()
-	# 同步回退分數與剩餘地塊
+	# 同步回退分數與剩餘地塊（寶石以 highest_score 計算，不回收也不重複給）
 	score -= int(entry.get("score", 0))
 	if is_daily_mode:
 		tiles_left += 1
+	round_over = false # 復原後解除鎖定
 	free_undo_left -= 1
 	undo_button.text = "復原 (%d)" % free_undo_left
 	_recalculate_tile_and_neighbors(coord, false)
@@ -377,6 +444,19 @@ func _build_ui() -> void:
 	hud_label.add_theme_font_size_override("font_size", 24)
 	root.add_child(hud_label)
 
+	# HUD 旁的模式切換按鈕
+	mode_button = Button.new()
+	mode_button.text = "切換模式"
+	mode_button.anchor_left = 1.0
+	mode_button.anchor_right = 1.0
+	mode_button.offset_left = -140.0
+	mode_button.offset_right = -20.0
+	mode_button.offset_top = 30.0
+	mode_button.offset_bottom = 82.0
+	mode_button.add_theme_font_size_override("font_size", 18)
+	mode_button.pressed.connect(_on_mode_pressed)
+	root.add_child(mode_button)
+
 	var rotate_btn := _make_button("旋轉")
 	rotate_btn.pressed.connect(_on_rotate_pressed)
 	var place_btn := _make_button("確認放置")
@@ -392,8 +472,16 @@ func _update_hud() -> void:
 	if hud_label == null:
 		return
 	var mode := "每日" if is_daily_mode else "無限"
-	var left := str(tiles_left) if is_daily_mode else "∞"
-	hud_label.text = "%s ｜ 剩餘 %s ｜ 分數 %d" % [mode, left, score]
+	var left := str(maxi(tiles_left, 0)) if is_daily_mode else "∞"
+	hud_label.text = "%s ｜ 剩餘 %s ｜ 分數 %d ｜ 寶石 %d" % [mode, left, score, gems]
+	if mode_button:
+		mode_button.text = "切換模式"
+
+
+func _on_mode_pressed() -> void:
+	is_daily_mode = not is_daily_mode
+	print("切換為 %s 模式，重新開局" % ("每日" if is_daily_mode else "無限"))
+	_start_round()
 
 
 func _make_button(text: String) -> Button:
