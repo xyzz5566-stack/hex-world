@@ -1,4 +1,4 @@
-# HANDOVER — 方向式旋轉（手指指向哪條邊就轉到那裡）
+# HANDOVER — 方向式旋轉（已完成，2026-12-18）
 
 ## 專案現況
 
@@ -45,6 +45,21 @@ sector_idx  = local_edge / 2        # 每 2 條邊一個扇形
 - ❌ 存取 `sectors[0]` 前一律 `if arr.is_empty(): return`，避免 `Index 0 out of bounds`。
 - ❌ 手牌（`pending_preview`）與 `next_sectors` **不可共用同一份陣列**；`_show_preview()` 只認 `pending_preview`，否則會出現「替換後手上還是同一塊」。
 - ❌ 替換後要 `_reset_gesture_flags()`，否則拖曳旗標卡住。
+
+
+### 實作結果（2026-12-18 已上線）
+
+- commit `f3fba33`，gh-pages 已部署成功（run #50294310181）。
+- `_pointer_to_geo_edge()`：`v = world_pos - _hex_center(preview_coord)`，`v.y /= ISO_Y`，
+  `k = round((atan2deg(v) - 60) / 60)`，`geo_edge = (k % 6 + 6) % 6`（幾何邊 e 的邊中點在 `60*e+60`）。
+  離中心 < `HEX_SIZE*0.3` 回 -1（方位無意義）。
+- `_update_directional_rotation()`：`preview_rotation = geo_edge`（絕對角度）；12° 滯後死區
+  （`d_new + ROTATE_DEAD_DEG > d_cur` 就不轉）防交界抖動；朝向真的變才重繪。
+- 輸入：`InputEventScreenDrag`（旋轉中單指）與 `InputEventMouseMotion` 改呼叫
+  `_update_dir_rotation_from_screen(event.position)`；`_rotate_drag_step()` 與 `ROTATE_PX_*` 保留但已無呼叫點。
+- 手感微調只需改 `ROTATE_DEAD_DEG`（現 12°）。
+- 憑證：push 用 `GITHUB_PAT_HEXWORLD`（受保護憑證庫）；
+  `~/.config/openclaw-git/github-token` 那顆舊 PAT 缺 Contents 寫入權限，push 會 403，勿用。
 
 ## 驗收
 
