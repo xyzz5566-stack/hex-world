@@ -37,6 +37,11 @@ var preview_rotation := 0
 var preview_sectors: Array = []
 var next_sectors: Array = []
 var next_preview: Node2D = null # 右下角迷你六邊形
+var pending_preview: Array = [] # 待放預覽的扇形（換格時沿用以保留保留格交換成果）
+var hold_sectors: Array = [] # 保留格（左下角）
+var hold_preview: Node2D = null # 左下角保留格迷你六邊形
+var hold_button: Button = null
+var can_hold: bool = true # 每放置一塊才重置，避免同回合無限交換
 
 var free_undo_left := 5
 var undo_button: Button = null
@@ -116,6 +121,12 @@ func _start_round() -> void:
 		tiles_left = -1
 	_roll_styles()
 	next_sectors = _random_sectors()
+	# 新局清空保留格並解鎖
+	pending_preview = []
+	hold_sectors = []
+	can_hold = true
+	_refresh_hold_preview()
+	_update_hold_button()
 
 	# 三塊起始地塊（不列入復原紀錄）
 	_place_initial(Vector2i(0, 0), Terrain.CITY)
@@ -461,7 +472,10 @@ func _show_preview(coord: Vector2i) -> void:
 	# 用「下一塊」的地形，放置後才補抽新的一組
 	if next_sectors.is_empty():
 		next_sectors = _random_sectors()
-	preview_sectors = next_sectors.duplicate()
+	# 換格沿用待放內容（含保留格交換結果）；沒有才從「下一塊」取
+	if pending_preview.is_empty():
+		pending_preview = next_sectors.duplicate()
+	preview_sectors = pending_preview.duplicate()
 	# 換格時保留目前朝向，避免旋轉成果被清掉
 	preview_tile = _make_tile(coord, preview_sectors, preview_rotation)
 	preview_tile.modulate = Color(1, 1, 1, 0.55)
@@ -495,6 +509,10 @@ func _on_place_pressed() -> void:
 	var secs: Array = preview_sectors.duplicate()
 	# 本塊放置後補抽新的「下一塊」
 	next_sectors = _random_sectors()
+	pending_preview = next_sectors.duplicate()
+	# 放置後解除保留鎖，下一回合可再保留一次
+	can_hold = true
+	_update_hold_button()
 	grid_data[coord] = {
 		"terrain": int(secs[0]),
 		"rotation": preview_rotation,
@@ -526,7 +544,99 @@ func _on_place_pressed() -> void:
 			print("本局結束：每日 60 格已用盡，總分 %d" % score)
 	_recalculate_tile_and_neighbors(coord, true)
 	_draw_edge_links()
+	# 同步右下「下一塊」與左下「保留格」預覽
+	_refresh_next_preview()
+	_refresh_hold_preview()
 	_update_hud()
+
+
+# ---------- 保留格（Hold） ----------
+
+# 把當前預覽存進保留格；已有保留格則與之交換
+func _on_hold_pressed() -> void:
+	if preview_tile == null or not is_instance_valid(preview_tile):
+		print("先點空白格產生預覽")
+		return
+	if not can_hold:
+		print("本回合已保留過，放置後才能再用")
+		return
+	if hold_sectors.is_empty():
+		# 空保留格：存入當前預覽，並從「下一塊」拉新的預覽
+		hold_sectors = preview_sectors.duplicate()
+		preview_sectors = next_sectors.duplicate()
+		next_sectors = _random_sectors()
+	else:
+		# 已有保留格：兩者交換
+		var tmp: Array = hold_sectors
+		hold_sectors = preview_sectors.duplicate()
+		preview_sectors = tmp
+	# 重繪預覽扇形（不重抽座標、不動節點）
+	var fan := preview_tile.get_node_or_null("Visual/Sectors") as Node2D
+	if fan:
+		_redraw_sectors(fan, preview_sectors, preview_rotation)
+	_set_label(preview_tile, preview_sectors, 0)
+	pending_preview = preview_sectors.duplicate()
+	can_hold = false
+	_update_hold_button()
+	_refresh_next_preview()
+	_refresh_hold_preview()
+
+
+func _update_hold_button() -> void:
+	if hold_button == null or not is_instance_valid(hold_button):
+		return
+	hold_button.disabled = not can_hold
+	hold_button.text = "保留" if can_hold else "已保留"
+
+
+# 左下角「保留格」迷你斜視六邊形（純色簡潔）
+func _build_hold_preview(root: Control) -> void:
+	var holder := Control.new()
+	holder.anchor_left = 0.0
+	holder.anchor_right = 0.0
+	holder.anchor_top = 1.0
+	holder.anchor_bottom = 1.0
+	holder.offset_left = 20.0
+	holder.offset_right = 170.0
+	holder.offset_top = -300.0
+	holder.offset_bottom = -140.0
+	holder.mouse_filter = Control.MOUSE_FILTER_PASS
+	root.add_child(holder)
+
+	var tip := Label.new()
+	tip.text = "保留格"
+	tip.position = Vector2(0, 0)
+	tip.size = Vector2(150, 24)
+	tip.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	tip.add_theme_font_size_override("font_size", 16)
+	holder.add_child(tip)
+
+	hold_preview = Node2D.new()
+	hold_preview.name = "HoldPreview"
+	hold_preview.position = Vector2(75, 88)
+	hold_preview.scale = Vector2(0.62, 0.62) # 迷你尺寸
+	holder.add_child(hold_preview)
+
+	hold_button = Button.new()
+	hold_button.text = "保留"
+	hold_button.offset_left = 1.0
+	hold_button.offset_right = 149.0
+	hold_button.offset_top = 118.0
+	hold_button.offset_bottom = 158.0
+	hold_button.add_theme_font_size_override("font_size", 20)
+	hold_button.pressed.connect(_on_hold_pressed)
+	holder.add_child(hold_button)
+	_refresh_hold_preview()
+
+
+func _refresh_hold_preview() -> void:
+	if hold_preview == null or not is_instance_valid(hold_preview):
+		return
+	for c in hold_preview.get_children():
+		c.queue_free()
+	if hold_sectors.is_empty():
+		return
+	hold_preview.add_child(_build_hex_visual(hold_sectors, 0, false))
 func _on_undo_pressed() -> void:
 	if place_order.is_empty() or free_undo_left <= 0:
 		print("沒有可復原的地塊或次數用盡")
@@ -862,6 +972,7 @@ func _build_ui() -> void:
 		box.add_child(b)
 
 	_build_next_preview(root)
+	_build_hold_preview(root)
 
 
 func _update_hud() -> void:
