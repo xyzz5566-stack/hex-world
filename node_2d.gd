@@ -1485,43 +1485,13 @@ func _add_joint_disc(parent: Node2D, pos: Vector2, radius: float, col: Color, z:
 # 已放置的同地形相鄰地塊之間畫連通色帶（Approach A 預留接口）
 # 兩段式繪製：先整組深色底描邊，再整組亮面色帶，最後各層補接合片。
 func _draw_edge_links() -> void:
-	if edge_links == null:
-		return
-	for c in edge_links.get_children():
-		c.queue_free()
-	var segs: Array = _collect_edge_links()
-	if segs.is_empty():
-		return
-	var grouping: Dictionary = _group_edge_links(segs)
-	var by_terrain := {}
-	for s in segs:
-		var t: int = int(s["terrain"])
-		var ka := Vector3i(s["a"].x, s["a"].y, t)
-		var root: Vector3i = _uf_find(grouping["parent"], ka)
-		var peak: int = int(grouping["info"][root]["peak"])
-		var it := {
-			"a": s["a"],
-			"b": s["b"],
-			"w": _link_width(peak),
-			"z": maxi(_link_z(s["a"]), _link_z(s["b"])),
-		}
-		if not by_terrain.has(t):
-			by_terrain[t] = []
-		by_terrain[t].append(it)
-	# 第一層：整組深色底描邊先全部畫完
-	for t in by_terrain.keys():
-		var under: Color = _terrain_color(int(t)).darkened(0.45)
-		under.a = LINK_REST_ALPHA * 0.8
-		_draw_link_batch(edge_links, by_terrain[t], under, 4.5)
-	# 第二層：統一蓋上亮面色帶
-	for t in by_terrain.keys():
-		var col: Color = _terrain_color(int(t)).lightened(0.18)
-		col.a = LINK_REST_ALPHA
-		_draw_link_batch(edge_links, by_terrain[t], col, 0.0)
+	# 放置後不畫任何邊緣連線／描邊，避免交界處留下深色殘影
+	if edge_links != null:
+		for c in edge_links.get_children():
+			edge_links.remove_child(c)
+			c.queue_free()
+	return
 
-
-# 放置後的「這一轉成立了」高亮：畫進 preview_links，短暫亮起後淡出，
-# 靜置時只留 LINK_REST_ALPHA 的低調色帶，不會永久滿畫面發光。
 func _flash_placed_links(_coord: Vector2i) -> void:
 	# 放置後不再另外畫高亮線段（會留下黑色底描邊殘影）；
 	# 成立的連線已由 _draw_edge_links 以低透明度呈現。
