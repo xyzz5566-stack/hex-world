@@ -298,7 +298,8 @@ func _draw_sectors() -> Array:
 	if pick.size() < 3:
 		pick = _make_pure()
 	if not is_daily_mode:
-		# 無限模式防連抽：同樣的純色、或連續兩個三色都不行
+		# 無限模式：袋子洗完後，三色與雙色合計最多 2 張（其餘必為純色），
+		# 避免雙色/三色過多造成場上無法連接；防連抽：同樣純色或連續兩張花牌都不行
 		if _violates_streak(pick, last_sectors):
 			var swapped := false
 			for i in bag.size():
@@ -316,6 +317,9 @@ func _draw_sectors() -> Array:
 						pick = cand
 						break
 	last_sectors = pick.duplicate()
+	if not is_daily_mode:
+		pick = _ensure_placeable(pick)
+		last_sectors = pick.duplicate()
 	return pick
 
 
@@ -325,12 +329,44 @@ func _violates_streak(cand: Array, prev: Array) -> bool:
 		return false
 	var kind_c: int = _sector_kind(cand)
 	var kind_p: int = _sector_kind(prev)
+	# 無限模式：雙色與三色都算「花牌」，不可連續出現
+	if not is_daily_mode and kind_c >= 2 and kind_p >= 2:
+		return true
 	if kind_c == 3 and kind_p == 3:
 		return true # 不可連續兩個三色
 	if kind_c == 1 and kind_p == 1:
 		# 純色時：地形一模一樣才禁止
 		return int(cand[0]) == int(prev[0])
 	return false
+
+
+# 檢查這組扇形是否能與目前盤面至少一條相鄰邊配對（轉任何角度都算）
+func _has_any_connection(secs: Array) -> bool:
+	for coord in grid_data.keys():
+		for rot in 6:
+			var entry := {"sectors": secs, "rotation": rot}
+			for dir_i in 6:
+				var nb: Vector2i = coord + DIRS[dir_i]
+				if not grid_data.has(nb):
+					continue
+				var mine: int = _sector_terrain_at(entry, _dir_to_edge(dir_i))
+				var theirs: int = _sector_terrain_at(grid_data[nb], _dir_to_edge((dir_i + 3) % 6))
+				if mine == theirs:
+					return true
+	return false
+
+
+# 無限模式保險：抽到完全接不上的方塊就重抽，保證至少有一面可連接
+func _ensure_placeable(secs: Array) -> Array:
+	if secs.is_empty() or grid_data.is_empty():
+		return secs
+	if _has_any_connection(secs):
+		return secs
+	for _i in 30:
+		var cand: Array = _random_sectors()
+		if _has_any_connection(cand):
+			return cand
+	return secs
 
 
 # 1 = 純色、2 = 兩種、3 = 三種
@@ -343,12 +379,22 @@ func _sector_kind(secs: Array) -> int:
 
 # 建立一袋 10 塊：必含指定數量，其餘依本模式機率補齊後洗牌
 func _build_bag() -> Array:
-	var three_need: int = 3 if is_daily_mode else 1
-	var two_need: int = 3 if is_daily_mode else 2
 	var items: Array = []
-	for _i in three_need:
+	if not is_daily_mode:
+		# 無限模式：每袋 10 塊固定 2 張三色、2 張雙色、6 張純色，
+		# 花牌（雙色/三色）占比降為 40%，避免場上接不起來。
+		for _i in 2:
+			items.append(_make_three())
+		for _i in 2:
+			items.append(_make_two())
+		for _i in 6:
+			items.append(_make_pure())
+		_shuffle_sectors(items)
+		return items
+	# 每日模式維持原本：3 張三色、3 張雙色，其餘依機率補齊
+	for _i in 3:
 		items.append(_make_three())
-	for _i in two_need:
+	for _i in 3:
 		items.append(_make_two())
 	var guard: int = 0
 	while items.size() < 10 and guard < 40:
