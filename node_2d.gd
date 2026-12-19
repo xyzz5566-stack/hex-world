@@ -764,9 +764,14 @@ func _add_line_quad(parent: Node2D, center: Vector2, dir: Vector2, thick: float,
 	return l
 
 
+const SHOW_MATCH_LABELS := false # 暫時關閉格上 ×N 文字標籤（僅影響顯示，不影響計分）
+
 func _set_label(tile: Node2D, sectors: Array, lv: int) -> void:
 	var lbl := tile.get_node_or_null("InfoLabel") as Label
 	if lbl == null:
+		return
+	if not SHOW_MATCH_LABELS:
+		lbl.text = ""
 		return
 	if sectors.is_empty():
 		return
@@ -1490,6 +1495,14 @@ func _draw_edge_links() -> void:
 		for c in edge_links.get_children():
 			edge_links.remove_child(c)
 			c.queue_free()
+	# 暫時不顯示已放置格上的 ×N 標籤：每次刷新時一併清掉舊標籤
+	if not SHOW_MATCH_LABELS:
+		for c in grid_data.keys():
+			var n: Node2D = grid_data[c].get("node")
+			if n != null and is_instance_valid(n):
+				var lbl := n.get_node_or_null("InfoLabel") as Label
+				if lbl != null:
+					lbl.text = ""
 	return
 
 func _flash_placed_links(_coord: Vector2i) -> void:
