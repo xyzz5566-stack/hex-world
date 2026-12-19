@@ -1129,7 +1129,9 @@ func _refresh_preview_links() -> void:
 	if preview_tile == null:
 		return
 	var entry := {"sectors": preview_sectors, "rotation": preview_rotation}
-	var hits: int = 0
+	# 先掃出這一轉所有命中的邊，再統一粗細後一次分層畫完，
+	# 避免「邊畫邊加粗」讓前後兩條寬度不同、接縫出現階梯。
+	var items: Array = []
 	for i in 6:
 		var nb: Vector2i = preview_coord + DIRS[i]
 		if not grid_data.has(nb):
@@ -1137,11 +1139,19 @@ func _refresh_preview_links() -> void:
 		var mine: int = _sector_terrain_at(entry, _dir_to_edge(i))
 		var theirs: int = _sector_terrain_at(grid_data[nb], _dir_to_edge((i + 3) % 6))
 		if mine == theirs:
-			hits += 1
-			# 預覽連線也加底描邊，並隨命中數變粗，讓「這一轉有幾條」一眼可見
-			var w: float = 8.0 + float(hits) * 1.5
-			_draw_link(preview_links, preview_coord, nb, Color(0.35, 0.25, 0.0, 0.8), w + 4.0)
-			_draw_link(preview_links, preview_coord, nb, Color(1.0, 0.97, 0.55, 1.0), w)
+			items.append({"a": preview_coord, "b": nb})
+	if items.is_empty():
+		return
+	# 命中越多越粗，但同一轉的每一條都一樣粗
+	var w: float = 8.0 + float(items.size()) * 1.5
+	for it in items:
+		it["w"] = w
+		it["z"] = maxi(_link_z(it["a"]), _link_z(it["b"]))
+	# 第一層深色底描邊（整組先畫完），第二層亮面色帶
+	_draw_link_batch(preview_links, items, Color(0.35, 0.25, 0.0, 0.8), 4.0)
+	_draw_link_batch(preview_links, items, Color(1.0, 0.97, 0.55, 1.0), 0.0)
+
+
 func _clear_preview_links() -> void:
 	if preview_links == null:
 		return
@@ -1202,41 +1212,34 @@ func _draw_legal_hint(coord: Vector2i) -> void:
 		hint_layer.add_child(bar)
 
 
-# 在 a、b 兩格的共用邊上畫色帶：貼平斜視地面、只佔接縫處
-func _draw_link(parent: Node2D, a: Vector2i, b: Vector2i, color: Color, width: float) -> void:
+# ---------- 色帶批次繪製：統一寬度 + 分層 + 接合片 ----------
+
+const LINK_WIDTH_BASE := 9.0
+const LINK_WIDTH_PER_MATCH := 1.2
+const LINK_JOINT_SEGMENTS := 20
+
+# 一組連通色帶的統一寬度（取組內最高連通數，整組同寬）
+func _link_width(peak: int) -> float:
+	return LINK_WIDTH_BASE + float(mini(peak, 6)) * LINK_WIDTH_PER_MATCH
+
+
+# 與地塊共用同一套 y 排序
+func _link_z(coord: Vector2i) -> int:
+	return clampi(int(_hex_center(coord).y / 10.0), -200, 200)
+
+
+# 某條邊的兩個端點（斜視壓扁後的本地座標，已加上 a 的中心）
+func _link_endpoints(a: Vector2i, b: Vector2i) -> Array:
 	var di: int = DIRS.find(b - a)
 	if di < 0:
-		return
-	# DIRS[i] 的共用邊 = 頂點 (-1-i) 到頂點 (-i)（本地座標，未旋轉）
-	# 這正好對應 _dir_to_edge(i) = 5-i 這條幾何邊，兩者索引順序一致
-	var pa: Vector2 = _hex_vertex((-1 - di + 12) % 6)
-	var pb: Vector2 = _hex_vertex((-di + 12) % 6)
+		return []
 	var center: Vector2 = _hex_center(a)
-	# 直接連到兩個頂點（不外延、不跨越鄰格）。
-	# 刻意不做 10% 內縮：相鄰兩條高亮邊在共用頂點會各退一段，
-	# 交會處就會出現「缺角」。改靠圓頭端點把轉角補平。
-	var line := Line2D.new()
-	line.add_point(center + pa)
-	line.add_point(center + pb)
-	line.width = width
-	line.default_color = color
-	line.begin_cap_mode = Line2D.LINE_CAP_ROUND
-	line.end_cap_mode = Line2D.LINE_CAP_ROUND
-	line.joint_mode = Line2D.LINE_JOINT_ROUND
-	line.antialiased = true
-	# 與地塊共用同一套 y 排序，色帶貼在接縫、不干擾前後遮擋
-	var za: int = clampi(int(_hex_center(a).y / 10.0), -200, 200)
-	var zb: int = clampi(int(_hex_center(b).y / 10.0), -200, 200)
-	line.z_index = maxi(za, zb)
-	parent.add_child(line)
+	return [center + _hex_vertex((-1 - di + 12) % 6), center + _hex_vertex((-di + 12) % 6)]
 
 
-# 已放置的同地形相鄰地塊之間畫連通色帶（Approach A 預留接口）
-func _draw_edge_links() -> void:
-	if edge_links == null:
-		return
-	for c in edge_links.get_children():
-		c.queue_free()
+# 掃出所有「同地形相連」的接縫（每對只取一次）
+func _collect_edge_links() -> Array:
+	var segs: Array = []
 	for coord in grid_data.keys():
 		# 只掃 3 個方向，避免同一對重複畫
 		for i in 3:
@@ -1247,19 +1250,139 @@ func _draw_edge_links() -> void:
 			var t2: int = _sector_terrain_at(grid_data[nb], _dir_to_edge((i + 3) % 6))
 			if t1 != t2:
 				continue
-			_draw_edge_band(coord, nb, t1, LINK_REST_ALPHA)
+			segs.append({"a": coord, "b": nb, "terrain": t1})
+	return segs
 
 
-# 單一連通色帶：深色底 + 亮色主體，寬度隨相鄰匹配數增加
-func _draw_edge_band(coord: Vector2i, nb: Vector2i, terrain: int, alpha: float) -> void:
-	var t1_matches: int = int(grid_data[coord].get("match_count", 0))
-	var width: float = 9.0 + float(mini(t1_matches, 6)) * 1.2
-	var col: Color = _terrain_color(terrain).lightened(0.42)
-	col.a = alpha
-	var under: Color = _terrain_color(terrain).darkened(0.62)
-	under.a = alpha * 0.9
-	_draw_link(edge_links, coord, nb, under, width + 4.5)
-	_draw_link(edge_links, coord, nb, col, width)
+# 併查集：把相連的同地形接縫併成一群（群組鍵 = 格座標 + 地形）
+func _uf_find(parent: Dictionary, k: Vector3i) -> Vector3i:
+	var r: Vector3i = k
+	while parent.has(r) and parent[r] != r:
+		r = parent[r]
+	var c: Vector3i = k
+	while parent.has(c) and parent[c] != r:
+		var nxt: Vector3i = parent[c]
+		parent[c] = r
+		c = nxt
+	return r
+
+
+func _uf_union(parent: Dictionary, a: Vector3i, b: Vector3i) -> void:
+	var ra: Vector3i = _uf_find(parent, a)
+	var rb: Vector3i = _uf_find(parent, b)
+	if ra != rb:
+		parent[rb] = ra
+
+
+# 依連通群組算出每群的統一寬度
+func _group_edge_links(segs: Array) -> Dictionary:
+	var parent := {}
+	for s in segs:
+		var ka := Vector3i(s["a"].x, s["a"].y, int(s["terrain"]))
+		var kb := Vector3i(s["b"].x, s["b"].y, int(s["terrain"]))
+		if not parent.has(ka):
+			parent[ka] = ka
+		if not parent.has(kb):
+			parent[kb] = kb
+		_uf_union(parent, ka, kb)
+	var info := {}
+	for s in segs:
+		var ka := Vector3i(s["a"].x, s["a"].y, int(s["terrain"]))
+		var root: Vector3i = _uf_find(parent, ka)
+		if not info.has(root):
+			info[root] = {"edges": 0, "peak": 0}
+		info[root]["edges"] = int(info[root]["edges"]) + 1
+		var m1: int = int(grid_data[s["a"]].get("match_count", 0))
+		var m2: int = int(grid_data[s["b"]].get("match_count", 0))
+		info[root]["peak"] = maxi(int(info[root]["peak"]), maxi(m1, m2))
+	return {"parent": parent, "info": info}
+
+
+# 批次畫同色色帶：items 每筆含 a / b / w（寬度）/ z。
+# 先畫完整批線段，再在「兩條以上共用」的交會頂點補圓形接合片，
+# 讓轉角由一片圓滑蓋過，不會出現階梯狀斷差。
+func _draw_link_batch(parent: Node2D, items: Array, col: Color, extra: float) -> void:
+	var joints := {}
+	for it in items:
+		var pts: Array = _link_endpoints(it["a"], it["b"])
+		if pts.is_empty():
+			continue
+		var w: float = float(it["w"]) + extra
+		var z: int = int(it["z"])
+		var line := Line2D.new()
+		line.add_point(pts[0])
+		line.add_point(pts[1])
+		line.width = w
+		line.default_color = col
+		line.begin_cap_mode = Line2D.LINE_CAP_ROUND
+		line.end_cap_mode = Line2D.LINE_CAP_ROUND
+		line.joint_mode = Line2D.LINE_JOINT_ROUND
+		line.antialiased = true
+		line.z_index = z
+		parent.add_child(line)
+		for p in pts:
+			var k: String = "%d,%d" % [int(round(p.x * 10.0)), int(round(p.y * 10.0))]
+			if not joints.has(k):
+				joints[k] = {"pos": p, "n": 0, "w": w, "z": z}
+			joints[k]["n"] = int(joints[k]["n"]) + 1
+			joints[k]["w"] = maxf(float(joints[k]["w"]), w)
+			joints[k]["z"] = maxi(int(joints[k]["z"]), z)
+	for k in joints.keys():
+		var j: Dictionary = joints[k]
+		if int(j["n"]) < 2:
+			continue
+		_add_joint_disc(parent, j["pos"], float(j["w"]) * 0.5, col, int(j["z"]))
+
+
+# 交會頂點的圓形接合片（補平兩條色帶轉角）
+func _add_joint_disc(parent: Node2D, pos: Vector2, radius: float, col: Color, z: int) -> void:
+	var pts := PackedVector2Array()
+	for i in LINK_JOINT_SEGMENTS:
+		var a: float = TAU * float(i) / float(LINK_JOINT_SEGMENTS)
+		pts.append(pos + Vector2(cos(a), sin(a)) * radius)
+	var disc := Polygon2D.new()
+	disc.polygon = pts
+	disc.color = col
+	disc.z_index = z
+	parent.add_child(disc)
+
+
+# 已放置的同地形相鄰地塊之間畫連通色帶（Approach A 預留接口）
+# 兩段式繪製：先整組深色底描邊，再整組亮面色帶，最後各層補接合片。
+func _draw_edge_links() -> void:
+	if edge_links == null:
+		return
+	for c in edge_links.get_children():
+		c.queue_free()
+	var segs: Array = _collect_edge_links()
+	if segs.is_empty():
+		return
+	var grouping: Dictionary = _group_edge_links(segs)
+	var by_terrain := {}
+	for s in segs:
+		var t: int = int(s["terrain"])
+		var ka := Vector3i(s["a"].x, s["a"].y, t)
+		var root: Vector3i = _uf_find(grouping["parent"], ka)
+		var peak: int = int(grouping["info"][root]["peak"])
+		var it := {
+			"a": s["a"],
+			"b": s["b"],
+			"w": _link_width(peak),
+			"z": maxi(_link_z(s["a"]), _link_z(s["b"])),
+		}
+		if not by_terrain.has(t):
+			by_terrain[t] = []
+		by_terrain[t].append(it)
+	# 第一層：整組深色底描邊先全部畫完
+	for t in by_terrain.keys():
+		var under: Color = _terrain_color(int(t)).darkened(0.62)
+		under.a = LINK_REST_ALPHA * 0.9
+		_draw_link_batch(edge_links, by_terrain[t], under, 4.5)
+	# 第二層：統一蓋上亮面色帶
+	for t in by_terrain.keys():
+		var col: Color = _terrain_color(int(t)).lightened(0.42)
+		col.a = LINK_REST_ALPHA
+		_draw_link_batch(edge_links, by_terrain[t], col, 0.0)
 
 
 # 放置後的「這一轉成立了」高亮：畫進 preview_links，短暫亮起後淡出，
@@ -1272,6 +1395,8 @@ func _flash_placed_links(coord: Vector2i) -> void:
 	preview_links.modulate.a = 1.0
 	_clear_preview_links()
 	var entry: Dictionary = grid_data[coord]
+	# 這轉成立的所有邊先收齊，統一寬度後分層畫，接縫才不會出現斷差
+	var items: Array = []
 	for i in 6:
 		var nb: Vector2i = coord + DIRS[i]
 		if not grid_data.has(nb):
@@ -1280,9 +1405,16 @@ func _flash_placed_links(coord: Vector2i) -> void:
 		var theirs: int = _sector_terrain_at(grid_data[nb], _dir_to_edge((i + 3) % 6))
 		if mine != theirs:
 			continue
-		var width: float = 12.0
-		_draw_link(preview_links, coord, nb, Color(1.0, 0.97, 0.60, 1.0), width + 5.0)
-		_draw_link(preview_links, coord, nb, Color(1.0, 1.0, 0.80, 1.0), width)
+		items.append({
+			"a": coord,
+			"b": nb,
+			"w": 12.0,
+			"z": maxi(_link_z(coord), _link_z(nb)),
+		})
+	if items.is_empty():
+		return
+	_draw_link_batch(preview_links, items, Color(1.0, 0.97, 0.60, 1.0), 5.0)
+	_draw_link_batch(preview_links, items, Color(1.0, 1.0, 0.80, 1.0), 0.0)
 	link_flash_tween = create_tween()
 	link_flash_tween.tween_property(preview_links, "modulate:a", 0.0, 0.55)
 	link_flash_tween.tween_callback(_clear_preview_links_and_reset)
