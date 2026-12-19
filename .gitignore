@@ -5,3 +5,5 @@ android/build/
 
 # 建置輸出
 build/
+
+tools/node_modules/

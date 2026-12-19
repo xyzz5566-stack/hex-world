@@ -100,7 +100,7 @@ var last_prev_best := 0
 var daily_result_available := false # 本日已結算，可重看結算卡片
 var show_result_button: Button = null # 關掉結算卡片後可再叫出來欣賞成果
 var link_flash_tween: Tween = null
-const LINK_REST_ALPHA := 0.85 # 色帶靜置透明度（放置瞬間的黃光高亮會淡出成這個低調色帶）
+const LINK_REST_ALPHA := 0.34 # 色帶靜置透明度：只是「連起來了」的淡提示，不再是一片亮到刺眼的高亮
 var ui_root: Control = null # UI 根層（結算卡片掛這裡）
 var daily_gem_day := 0 # 每日寶石結算對應的日期種子（同一天只結算一次）
 var daily_gem_earned := 0 # 該日已領的每日寶石（重玩只補差額，不重複發）
@@ -565,6 +565,10 @@ func _redraw_sectors(fan: Node2D, sectors: Array, rotation: int, with_props := t
 		var tex: Texture2D = _sector_texture(terrain)
 		if tex != null:
 			_add_sector_sprite(fan, tex, k, rot)
+			# 貼圖只畫地面：房屋／樹木仍在 fan（未壓扁、未旋轉）上直立繪製，
+			# 否則貼圖被轉到側邊時，建築物會跟著歪成倒下去的樣子。
+			if with_props:
+				_add_sector_props(fan, k, terrain, (v1 + v2 + v3) / 4.0 * 0.84)
 			continue
 		var poly := Polygon2D.new()
 		poly.polygon = PackedVector2Array([Vector2.ZERO, v1, v2, v3])
@@ -1168,11 +1172,27 @@ func _recalculate_tile_and_neighbors(coord: Vector2i, animate: bool) -> void:
 
 
 # 高連擊（5～6 邊）閃一下：短促亮起再回落，不做持續閃爍避免視覺疲勞
+# 重點：一顆 tile 連續觸發時，舊 tween 的 prev 會是上一次的黃光，
+# 直接快照 prev 會把高亮永久卡在格子上（「拚完還亮著」的元凶）。
+# 因此一律先殺舊 tween、把 modulate 歸回純白，再重新閃。
+var flash_tweens := {} # instance_id -> Tween
+
 func _flash_node(node: Node2D, col: Color) -> void:
-	var prev: Color = node.modulate
+	if node == null or not is_instance_valid(node):
+		return
+	var key: int = node.get_instance_id()
+	var old = flash_tweens.get(key)
+	if old != null and is_instance_valid(old) and old.is_valid():
+		old.kill()
+	node.modulate = Color.WHITE
 	node.modulate = col
 	var tw := create_tween()
-	tw.tween_property(node, "modulate", prev, 0.28).set_trans(Tween.TRANS_SINE)
+	tw.tween_property(node, "modulate", Color.WHITE, 0.28).set_trans(Tween.TRANS_SINE)
+	tw.tween_callback(func():
+		flash_tweens.erase(key)
+		if is_instance_valid(node):
+			node.modulate = Color.WHITE)
+	flash_tweens[key] = tw
 
 
 func _pop(node: Node2D) -> void:
@@ -1482,12 +1502,12 @@ func _draw_edge_links() -> void:
 		by_terrain[t].append(it)
 	# 第一層：整組深色底描邊先全部畫完
 	for t in by_terrain.keys():
-		var under: Color = _terrain_color(int(t)).darkened(0.62)
-		under.a = LINK_REST_ALPHA * 0.9
+		var under: Color = _terrain_color(int(t)).darkened(0.45)
+		under.a = LINK_REST_ALPHA * 0.8
 		_draw_link_batch(edge_links, by_terrain[t], under, 4.5)
 	# 第二層：統一蓋上亮面色帶
 	for t in by_terrain.keys():
-		var col: Color = _terrain_color(int(t)).lightened(0.42)
+		var col: Color = _terrain_color(int(t)).lightened(0.18)
 		col.a = LINK_REST_ALPHA
 		_draw_link_batch(edge_links, by_terrain[t], col, 0.0)
 
