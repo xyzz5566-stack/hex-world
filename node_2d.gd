@@ -3,15 +3,15 @@ extends Node2D
 
 const HEX_SIZE := 60.0 # 六邊形外接圓半徑（Pointy-top）
 const ISO_Y := 0.56 # 斜視壓扁係數（偽 2.5D，對齊參考圖的近等角視角）
-const BASE_DEPTH := 11.0 # 底座厚度（視角壓平後收薄，避免側面過重）
+const BASE_DEPTH := 9.0 # 底座厚度（視角壓平後收薄，避免側面過重）
 const DIRS := [Vector2i(1, 0), Vector2i(1, -1), Vector2i(0, -1), Vector2i(-1, 0), Vector2i(-1, 1), Vector2i(0, 1)]
 
 enum Terrain { CITY, FOREST, LAKE }
 
 const TERRAIN_COLORS := [
-	Color(0.72, 0.63, 0.47), # CITY 暖土黃（城市＝旱地＋建築）
-	Color(0.22, 0.52, 0.24), # FOREST 飽和森林綠
-	Color(0.16, 0.55, 0.85), # LAKE 高飽和湖水藍
+	Color(0.86, 0.81, 0.71), # CITY 淺砂土（城市＝旱地＋建築）
+	Color(0.56, 0.82, 0.31), # FOREST 明亮草綠
+	Color(0.23, 0.66, 0.87), # LAKE 天空藍湖水
 ]
 const TERRAIN_SHORT := ["C", "F", "L"]
 
@@ -500,8 +500,18 @@ func _build_hex_visual(sectors: Array, rotation: int, with_props := true) -> Nod
 	var base := Polygon2D.new()
 	base.name = "Base"
 	base.polygon = side
-	base.color = Color(0.10, 0.11, 0.13, 0.95)
+	base.color = Color(0.93, 0.96, 1.0, 1.0) # 淡藍白側壁（參考圖的邊緣高光感）
 	visual.add_child(base)
+
+	# 地塊外緣極細白邊：讓相鄰地塊之間有清楚的分界，不會糊成一團
+	var rim := Line2D.new()
+	var rim_pts := PackedVector2Array(pts)
+	rim_pts.append(pts[0])
+	rim.points = rim_pts
+	rim.width = 2.0
+	rim.default_color = Color(1, 1, 1, 0.55)
+	rim.antialiased = true
+	visual.add_child(rim)
 
 	var fan := Node2D.new()
 	fan.name = "Sectors"
@@ -727,10 +737,11 @@ func _set_label(tile: Node2D, sectors: Array, lv: int) -> void:
 		return
 	if sectors.is_empty():
 		return
-	var txt := ""
-	for t in sectors:
-		txt += TERRAIN_SHORT[int(t)]
-	lbl.text = "%s ·%d" % [txt, lv]
+	# 參考圖不在格上寫字：只有真的連起來（lv >= 2）才顯示小小的 ×N
+	if lv < 2:
+		lbl.text = ""
+		return
+	lbl.text = "×%d" % lv
 
 
 # ---------- 預覽與放置 ----------
