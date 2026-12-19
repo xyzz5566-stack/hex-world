@@ -30,6 +30,24 @@ const STYLE_TINTS := [
 	[Color(0.94, 0.99, 1.00), Color(0.97, 1.00, 1.00)],
 ]
 
+# 每局抽一個「氛圍主題」：決定天空色與整體光色，地形形制仍各自抽。
+# 一致感（一局＝一個世界）＋變化量（形制還是會換）兩者兼顧，且不需要新美術。
+const THEME_NAMES := ["晴日", "黃昏", "雨霧", "極光夜"]
+# 天空底色（預設清除色），差異可以大，只影響背景不影響辨識
+const THEME_SKY := [
+	Color(0.42, 0.74, 0.81),
+	Color(0.94, 0.66, 0.48),
+	Color(0.62, 0.68, 0.72),
+	Color(0.20, 0.22, 0.40),
+]
+# 光色乘數：只 ±6%，地形色相鎖死（否則冬雪森林會像冰湖，配對辨識崩掉）
+const THEME_TINTS := [
+	Color(1.00, 1.00, 1.00),
+	Color(1.05, 1.00, 0.94),
+	Color(0.96, 0.98, 1.00),
+	Color(0.94, 0.96, 1.04),
+]
+
 var grid_data := {} # { Vector2i: { terrain, rotation, node, match_count } }
 var place_order: Array[Vector2i] = []
 
@@ -110,6 +128,7 @@ var pinch_dist := -1.0
 
 # 分數與每日模式
 var hud_label: Label = null
+var theme_label: Label = null # 本局風格（氛圍主題）小字
 var score := 0
 var tiles_left := -1 # -1 表示無限
 var is_daily_mode := false
@@ -119,6 +138,7 @@ var rng := RandomNumberGenerator.new()
 # 每局風格與寶石里程碑
 var style_idx := [0, 0, 0]
 var style_tints := [Color.WHITE, Color.WHITE, Color.WHITE]
+var theme_idx := 0 # 本局氛圍主題（THEME_NAMES 索引）
 var gems := 0
 var highest_score := 0 # 復原不回退，避免重複刷寶石
 var round_over := false
@@ -226,11 +246,20 @@ func _start_round() -> void:
 	_update_hud()
 
 
-# 每局抽一次三種地形風格
+# 每局抽一次：氛圍主題 + 三種地形形制
 func _roll_styles() -> void:
+	theme_idx = rng.randi() % THEME_NAMES.size()
+	_apply_theme()
 	for t in 3:
 		style_idx[t] = rng.randi() % STYLE_NAMES[t].size()
-		style_tints[t] = STYLE_TINTS[t][style_idx[t]]
+		# 把主題光色乘進地形色調，_terrain_color() 與 props 都會吃到，不必另寫分支
+		style_tints[t] = STYLE_TINTS[t][style_idx[t]] * THEME_TINTS[theme_idx]
+
+
+# 套用本局氛圍：改天空清除色（純渲染設定，不新增節點）
+func _apply_theme() -> void:
+	var sky: Color = THEME_SKY[theme_idx % THEME_SKY.size()]
+	RenderingServer.set_default_clear_color(sky)
 
 
 func _place_initial(coord: Vector2i, terrain: int) -> void:
@@ -2059,6 +2088,18 @@ func _build_ui() -> void:
 	hud_label.add_theme_font_size_override("font_size", 24)
 	root.add_child(hud_label)
 
+	# 本局風格小字（每局抽一次，整局固定）
+	theme_label = Label.new()
+	theme_label.anchor_left = 0.0
+	theme_label.anchor_right = 1.0
+	theme_label.anchor_top = 0.0
+	theme_label.offset_top = 84.0
+	theme_label.offset_bottom = 112.0
+	theme_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	theme_label.add_theme_font_size_override("font_size", 17)
+	theme_label.add_theme_color_override("font_color", Color(0.97, 0.95, 0.88, 0.85))
+	root.add_child(theme_label)
+
 	# HUD 旁的模式切換按鈕
 	mode_button = Button.new()
 	mode_button.text = "切換模式"
@@ -2154,6 +2195,8 @@ func _update_hud() -> void:
 	var mode := "每日" if is_daily_mode else "無限"
 	var left := str(maxi(tiles_left, 0)) if is_daily_mode else "∞"
 	hud_label.text = "%s ｜ 剩餘 %s ｜ 分數 %d ｜ 寶石 %d" % [mode, left, score, gems]
+	if theme_label:
+		theme_label.text = "本局風格：%s" % THEME_NAMES[theme_idx % THEME_NAMES.size()]
 	if mode_button:
 		mode_button.text = "切換模式"
 
@@ -2206,6 +2249,7 @@ func _save_mode_state(mode: bool) -> void:
 		"last_sectors": last_sectors.duplicate(),
 		"style_idx": style_idx.duplicate(),
 		"style_tints": style_tints.duplicate(),
+		"theme_idx": theme_idx,
 		"rng_seed": rng.seed,
 		"rng_state": rng.state,
 		"daily_seed": daily_seed,
@@ -2241,6 +2285,8 @@ func _load_mode_state(mode: bool) -> void:
 	last_sectors = st.get("last_sectors", [])
 	style_idx = st["style_idx"]
 	style_tints = st["style_tints"]
+	theme_idx = int(st.get("theme_idx", 0))
+	_apply_theme() # 切換模式要把天空換回該局主題
 	daily_seed = int(st["daily_seed"])
 	rng.seed = int(st["rng_seed"])
 	rng.state = int(st["rng_state"])
