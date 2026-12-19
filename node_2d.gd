@@ -973,6 +973,7 @@ func _on_place_pressed() -> void:
 	var gained := 10 + matched * 10 + (50 if matched >= 6 else 0)
 	grid_data[coord]["score"] = gained
 	score += gained
+	# 放置確認：預覽高亮一律立刻清空，不留下任何線段節點
 	_clear_preview_links()
 	# 3 連以上彈跳加大，完美匹配更明顯
 	_bounce_in(tile, 1.18 if matched >= 3 else 1.1)
@@ -1002,7 +1003,8 @@ func _on_place_pressed() -> void:
 			_settle_daily()
 	_recalculate_tile_and_neighbors(coord, true)
 	_draw_edge_links()
-	_flash_placed_links(coord) # 放完立刻把這次成立的高亮淡出，不留殘光
+	# 放置後不殘留高亮或深色底描邊；成立的連線由 _draw_edge_links 以靜置透明度呈現
+	_clear_preview_links()
 	# 同步右下「下一塊」與左下「保留格」預覽
 	_refresh_next_preview()
 	_refresh_hold_preview()
@@ -1285,9 +1287,15 @@ func _clear_preview_links() -> void:
 	# 進行中的淡出 tween 必須先停，否則它會把剛畫好的預覽連線又拉到 alpha 0
 	if link_flash_tween != null and link_flash_tween.is_valid():
 		link_flash_tween.kill()
+	link_flash_tween = null
+	# 立刻從場景樹移除再 queue_free，避免「已 queue_free 但尚未生效」的舊線段
+	# 在下一幀被 alpha 還原或新的預覽連線一起畫出來（黑色／黃色殘影的來源）。
 	for c in preview_links.get_children():
+		preview_links.remove_child(c)
 		c.queue_free()
+	preview_links.visible = true
 	preview_links.modulate.a = 1.0
+	preview_links.queue_redraw()
 
 
 # ---------- 合法空位提示 ----------
@@ -1514,43 +1522,17 @@ func _draw_edge_links() -> void:
 
 # 放置後的「這一轉成立了」高亮：畫進 preview_links，短暫亮起後淡出，
 # 靜置時只留 LINK_REST_ALPHA 的低調色帶，不會永久滿畫面發光。
-func _flash_placed_links(coord: Vector2i) -> void:
-	if preview_links == null:
-		return
-	if link_flash_tween != null and link_flash_tween.is_valid():
-		link_flash_tween.kill()
-	preview_links.modulate.a = 1.0
-	_clear_preview_links()
-	var entry: Dictionary = grid_data[coord]
-	# 這轉成立的所有邊先收齊，統一寬度後分層畫，接縫才不會出現斷差
-	var items: Array = []
-	for i in 6:
-		var nb: Vector2i = coord + DIRS[i]
-		if not grid_data.has(nb):
-			continue
-		var mine: int = _sector_terrain_at(entry, _dir_to_edge(i))
-		var theirs: int = _sector_terrain_at(grid_data[nb], _dir_to_edge((i + 3) % 6))
-		if mine != theirs:
-			continue
-		items.append({
-			"a": coord,
-			"b": nb,
-			"w": 12.0,
-			"z": maxi(_link_z(coord), _link_z(nb)),
-		})
-	if items.is_empty():
-		return
-	_draw_link_batch(preview_links, items, Color(1.0, 0.97, 0.60, 1.0), 5.0)
-	_draw_link_batch(preview_links, items, Color(1.0, 1.0, 0.80, 1.0), 0.0)
-	link_flash_tween = create_tween()
-	link_flash_tween.tween_property(preview_links, "modulate:a", 0.0, 0.55)
-	link_flash_tween.tween_callback(_clear_preview_links_and_reset)
+func _flash_placed_links(_coord: Vector2i) -> void:
+	# 放置後不再另外畫高亮線段（會留下黑色底描邊殘影）；
+	# 成立的連線已由 _draw_edge_links 以低透明度呈現。
+	_clear_preview_links_and_reset()
 
 
 func _clear_preview_links_and_reset() -> void:
 	_clear_preview_links()
 	if preview_links != null:
 		preview_links.modulate.a = 1.0
+		preview_links.queue_redraw()
 
 
 # ---------- 寶石與每日結算 ----------
