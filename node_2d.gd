@@ -203,6 +203,8 @@ func _start_round() -> void:
 		rng.randomize()
 		tiles_left = -1
 	_roll_styles()
+	# 每局風格會變，貼圖快取（含「查無此檔」的紀錄）要跟著失效重掃
+	sector_tex_cache.clear()
 	bag = []
 	last_sectors = []
 	next_sectors = _draw_sectors()
@@ -509,6 +511,8 @@ func _build_hex_visual(sectors: Array, rotation: int, with_props := true) -> Nod
 
 
 # 依 rotation 重算 3 個扇形（120° 弧，涵蓋 2 條邊）
+# 若有對應的美術切片貼圖就貼圖；沒有則退回純色 Polygon2D + 程式小物件。
+# 三片各自旋轉 0/120/240 度後再整體壓扁，即組成一整塊六邊形（含 2 色、3 色塊）。
 func _redraw_sectors(fan: Node2D, sectors: Array, rotation: int, with_props := true) -> void:
 	for c in fan.get_children():
 		c.queue_free()
@@ -518,14 +522,77 @@ func _redraw_sectors(fan: Node2D, sectors: Array, rotation: int, with_props := t
 		var v1 := _hex_vertex(i0)
 		var v2 := _hex_vertex((i0 + 1) % 6)
 		var v3 := _hex_vertex((i0 + 2) % 6)
+		var terrain: int = int(sectors[k])
+		var tex: Texture2D = _sector_texture(terrain)
+		if tex != null:
+			_add_sector_sprite(fan, tex, k, rot)
+			continue
 		var poly := Polygon2D.new()
 		poly.polygon = PackedVector2Array([Vector2.ZERO, v1, v2, v3])
-		poly.color = _terrain_color(int(sectors[k]))
+		poly.color = _terrain_color(terrain)
 		fan.add_child(poly)
 		if with_props:
 			# 四邊形質心往內縮一點，讓小物件站在扇形地面上
 			var centroid := (v1 + v2 + v3) / 4.0 * 0.88
-			_add_sector_props(fan, k, int(sectors[k]), centroid)
+			_add_sector_props(fan, k, terrain, centroid)
+
+
+# ---------- 美術切片（一個扇形 = 一張圖） ----------
+# 素材規格：見 assets/art/tiles/README.md
+# 切片圖是「未壓扁」的正六邊形切片，尖端朝上、頂點在圖片正中心。
+const SECTOR_TEX_PX := 1024.0 # 切片圖邊長
+const SECTOR_TEX_R_RATIO := 0.45 # 切片半徑 / 圖片邊長
+const SECTOR_TEX_DIR := "res://assets/art/tiles/"
+const TERRAIN_FILE_NAMES := ["city", "forest", "lake"]
+
+var sector_tex_cache := {} # path -> Texture2D 或 null（查過就記住，不重複掃硬碟）
+
+# 取某地形的切片貼圖：先找「地形_風格」專屬版，再退回「地形」通用版。
+# 都找不到就回 null，上層自動退回程式繪製，不會報錯、不會空白。
+func _sector_texture(terrain: int) -> Texture2D:
+	if terrain < 0 or terrain >= TERRAIN_FILE_NAMES.size():
+		return null
+	var base: String = TERRAIN_FILE_NAMES[terrain]
+	var style: int = 0
+	if terrain < style_idx.size():
+		style = int(style_idx[terrain])
+	for path in ["%s%s_%d.png" % [SECTOR_TEX_DIR, base, style], "%s%s.png" % [SECTOR_TEX_DIR, base]]:
+		if sector_tex_cache.has(path):
+			var hit = sector_tex_cache[path]
+			if hit != null:
+				return hit
+			continue
+		var tex: Texture2D = null
+		if ResourceLoader.exists(path):
+			tex = load(path) as Texture2D
+		sector_tex_cache[path] = tex
+		if tex != null:
+			return tex
+	return null
+
+
+# 把一片切片放到扇形位置：先旋轉（尖端對齊該扇形），再交給父層壓扁。
+# 旋轉在 Squash 子層發生，所以「先轉、後壓扁」，角度才不會被拉歪。
+func _add_sector_sprite(fan: Node2D, tex: Texture2D, k: int, rot: int) -> void:
+	var squash := Node2D.new()
+	squash.name = "Squash"
+	squash.scale = Vector2(1.0, ISO_Y)
+	fan.add_child(squash)
+
+	var sector := Node2D.new()
+	sector.name = "Sector%d" % k
+	# 素材尖端朝上（-Y），程式第 k 片尖端在 90+60*rot 度；每次轉 60 度。
+	sector.rotation_degrees = -180.0 + 120.0 * float(k) + 60.0 * float(rot)
+	squash.add_child(sector)
+
+	var spr := Sprite2D.new()
+	spr.texture = tex
+	spr.centered = false
+	# 讓圖片正中心（切片頂點）落在節點原點
+	spr.offset = Vector2(-SECTOR_TEX_PX * 0.5, -SECTOR_TEX_PX * 0.5)
+	var px_per_hex: float = SECTOR_TEX_PX * SECTOR_TEX_R_RATIO
+	spr.scale = Vector2.ONE * (HEX_SIZE / maxf(px_per_hex, 1.0))
+	sector.add_child(spr)
 
 
 # 在扇形質心附近畫 1～2 個極簡立體小物件剪影
